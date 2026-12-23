@@ -86,13 +86,15 @@ def test_prepare_profile_as_root_does_not_chown_what_a_link_points_to(tmp_path):
     os.symlink(victim, profile / ".cache")
     os.symlink(victim, profile / "tmp")
     (profile / ".config").mkdir()
-    os.symlink(vfile, profile / ".config" / "nested-link")  # reached by the migration walk
-    os.link(vfile, profile / ".config" / "hardlink")  # more than one link: must be left alone
+    os.symlink(vfile, profile / ".config" / "nested-link")
+    os.link(vfile, profile / ".config" / "hardlink")
     bp.prepare_profile(profile, NOBODY)
     assert os.lstat(victim).st_uid == 0 and os.lstat(vfile).st_uid == 0 and mode(victim) == 0o755
     assert os.lstat(profile / ".cache").st_uid == NOBODY[0] and (profile / ".cache").is_dir()
     assert os.lstat(profile).st_uid == NOBODY[0] and mode(profile) == 0o700
-    assert os.lstat(profile / ".config" / "nested-link").st_uid == NOBODY[0]  # the link itself, not its target
+    assert os.lstat(profile / ".config").st_uid == NOBODY[0]
+    # only the profile and its three folders are given to the browser user: nothing inside them is walked or chowned
+    assert os.lstat(profile / ".config" / "nested-link").st_uid == 0
     assert os.lstat(profile / ".config" / "hardlink").st_uid == 0
 
 

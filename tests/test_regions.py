@@ -71,8 +71,8 @@ async def wait_hashed(mgr, timeout=10):
     while time.time() < end:
         mgr.invalidate()
         regions = await mgr.rescan()
-        if all(f.sha256 for r in regions for f in r.files.values()):
-            return regions
+        if all(f.sha256 and f.entry is not None for r in regions for f in r.files.values()) and not mgr._storer.busy():
+            return regions  # hashed, and every file described and stored (the store worker has nothing more to do)
         await asyncio.sleep(0.05)
     raise AssertionError("hashing did not finish")
 
@@ -265,7 +265,7 @@ async def test_fresh_file_waits_until_the_copy_is_finished(root, mgr):
     assert entry["state"] == "hashing" and mgr._hasher.progress("oberpfalz", "map.pmtiles") is None
 
 
-async def test_legacy_pack_names_and_missing_manifest(root, mgr):
+async def test_builder_pack_names_and_missing_manifest(root, mgr):
     d = root / "oberpfalz"
     d.mkdir(parents=True)
     (d / "oberpfalz.pmtiles").write_bytes(pmtiles())

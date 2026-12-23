@@ -11,7 +11,7 @@ size limit, the file header, the optional SHA-256 and the free space are checked
 The state lives on disk (``.import-<kind>.part`` + ``.import-<kind>.json`` with the address, the validator, the optional
 SHA-256 and the length that is known to be fsynced), so an add-on restart in the middle is picked up by
 :meth:`car_media_hub.regions.RegionManager.resume_imports`; a part is cut back to its fsynced length before it is resumed.
-The SHA-256 computed while streaming goes straight into ``files.json``, so the finished file is served without being read again.
+The SHA-256 computed while streaming goes straight into the private cache ``.store-cache.json``, so the finished file is served without being read again.
 """
 from __future__ import annotations
 
@@ -419,6 +419,7 @@ async def run_import(manager: "RegionManager", task: "ImportTask", directory: Pa
         await asyncio.to_thread(_discard, part, meta_path)
         raise
     part_stat = await asyncio.to_thread(os.stat, part)  # size and mtime survive the rename: the identity of the hashed bytes
+    await asyncio.to_thread(manager.before_publish, directory, kind)
     await asyncio.to_thread(os.replace, part, final)
     await asyncio.to_thread(_discard, meta_path)
     if digest is not None:

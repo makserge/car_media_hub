@@ -16,7 +16,7 @@ from ..netguard import safe_http_url
 from ..names import dedupe_name, name_key, safe_component
 from ..rss.context import is_http_url
 from ..rss.feed import FeedItem, item_fingerprint, parse_feed, split_id
-from ..rss.state_import import item_key, url_key
+from ..rss.state_keys import item_key, url_key
 from .base import Candidate, Outcome
 from .fetch import has_wanted_extension
 from .registry import register_source
@@ -55,10 +55,6 @@ class RssSource(RemoteSource):
         if not isinstance(feed_url, str) or not is_http_url(feed_url.strip()):
             raise ValueError(f"rss: 'feed_url' must be an http(s) URL, got {feed_url!r}")
         self.feed_url = feed_url.strip()
-        removed = [key for key in ("parser", "parsers_dir") if self.settings.get(key) not in (None, "", "auto")]
-        if removed:
-            log.warning("%s: %s ignored: custom parsers were removed",
-                        self.name, " and ".join(f"'{key}'" for key in removed))
         self._items: dict[str, FeedItem] = {}
         self._warned: set[str] = set()
 

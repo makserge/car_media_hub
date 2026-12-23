@@ -187,7 +187,7 @@ async def test_refresh_builds_atomically_and_the_manifest_sees_it(tmp_path, src)
     assert st["lastError"] is None and st["rows"] == 2 and st["sourceUpdated"] == "2026-09-01" and not st["running"]
     assert st["lastSuccess"].endswith("Z")
     assert ref.output.exists()
-    assert [p.name for p in ref.folder.iterdir()] == [C.OUTPUT_NAME]  # no temp file left
+    assert sorted(p.name for p in ref.folder.iterdir()) == [C.OUTPUT_NAME, "files.json"]  # no temp file left, the descriptor is there
     assert not any((tmp_path / RA.RESOURCES_DIR / "tmp").iterdir())
     doc = RA.build_manifest(tmp_path, {})
     assert [(r["kind"], r["name"]) for r in doc["resources"]] == [("chargers", C.OUTPUT_NAME)]
@@ -242,7 +242,7 @@ async def test_failure_keeps_the_old_file_and_says_why(tmp_path, src):
     st = await ref.refresh()
     assert "HTTP 500" in st["lastError"] and ref.output.read_bytes() == good
     assert st["lastSuccess"] is not None  # the earlier success is still reported next to the error
-    assert [p.name for p in ref.folder.iterdir()] == [C.OUTPUT_NAME]
+    assert sorted(p.name for p in ref.folder.iterdir()) == [C.OUTPUT_NAME, "files.json"]  # + the descriptor
     # recovers: error cleared after a good run
     src.status = 200
     src.csv, src.etag = NEWER.encode("utf-8-sig"), '"v3"'

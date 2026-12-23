@@ -69,6 +69,14 @@ class HAClient:
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             log.warning("HA state %s failed: %s", entity_id, exc)
 
+    async def import_statistics(self, metadata: dict, stats: list[dict]) -> None:
+        """Import long-term statistics with their original timestamps (websocket ``recorder/import_statistics``).
+
+        Raises on failure (the caller decides about retries). Importing the same hour again replaces it.
+        """
+        await self.ws_command({"type": "recorder/import_statistics", "metadata": metadata, "stats": stats},
+                              timeout=30.0)
+
     async def persistent_create(self, notification_id: str, title: str, message: str) -> None:
         await self.call_service(
             "persistent_notification",

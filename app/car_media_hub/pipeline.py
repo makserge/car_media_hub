@@ -27,7 +27,7 @@ from car_media_hub.archive import (
     extract_nested,
     safe_extract,
 )
-from car_media_hub.cleaner import clean_release, display_text, map_renamed, repair_names
+from car_media_hub.cleaner import clean_release, display_text
 from car_media_hub.config import AUDIO_EXTS, library_blocks, path_relation
 from car_media_hub.diskspace import (
     NoSpaceError,
@@ -38,7 +38,7 @@ from car_media_hub.diskspace import (
     min_free_bytes,
 )
 from car_media_hub.hashing import hash_path, sha256_file
-from car_media_hub.names import SYNC_AUDIO_EXTS, dedupe_name, name_key
+from car_media_hub.names import dedupe_name, name_key
 from car_media_hub.sync import library_has_listable_file
 
 if TYPE_CHECKING:
@@ -63,7 +63,6 @@ STATE_LIBRARY_RETRY = "library:index_retry:v1"  # + ":<sha256 of the library pat
 STATE_LIBRARY_ALERT = "library:alert_posted:v1"  # "1" while the "library unavailable" notification is showing
 _USED_NAMES_CAP = 5000
 LIBRARY_RELEASE_ID = "library"  # release_id of tracks found by index_library()
-RSS_IMPORT_RELEASE_ID = "rss-import"  # release_id of tracks imported from rss_downloader's state
 _INDEX_BATCH = 200
 LIBRARY_UNAVAILABLE_NOTIFICATION = "car_media_hub_library_unavailable"
 _ENCODED_PREFIX = "~mw64~"  # a library path that is not valid UTF-8 or starts with this prefix, as the UI sends it back
@@ -577,23 +576,6 @@ def _restore_orphan_tmp(staging_path: str | None, tmp: Path) -> bool:
     return True
 
 
-def _repair_legacy(content: Path, report: dict[str, Any]) -> dict[str, Any]:
-    """Bring a release cleaned by 0.1 up to the 0.2 name rules; returns the updated report (blocking)."""
-    removed_hidden, renamed = repair_names(content)
-    kept: list[list[str]] = []
-    for rel, digest in report.get("kept_tracks", []):
-        if any(name.startswith(".") or name == "__MACOSX" for name in rel.split("/")):
-            continue  # removed with the hidden entries
-        kept.append([map_renamed(rel, renamed), digest])
-    return {
-        **report,
-        "kept_tracks": kept,
-        "removed_hidden": [display_text(item) for item in removed_hidden],
-        "renamed": [[display_text(old), display_text(new)] for old, new in renamed],
-        "unsyncable": [rel for rel, _digest in kept if os.path.splitext(rel)[1].lower() not in SYNC_AUDIO_EXTS],
-    }
-
-
 class Controller:
     """Coordinates sources, the cleaner, the database and Home Assistant notifications."""
 
@@ -915,8 +897,8 @@ class Controller:
                 self.db.delete_tracks_under(release.id, inner)
                 self.db.forget_source_hash(release.id)
                 logger.info("Forgot the deleted tracks %s of release %s (%s)", inner, release.id, release.name)
-        for owner in (LIBRARY_RELEASE_ID, RSS_IMPORT_RELEASE_ID):
-            self.db.delete_tracks_under(owner, rel)
+        # tracks that belong to no release (found by index_library()): their relpath is the library's
+        self.db.delete_unowned_tracks_under(rel)
         # An archive that brought nothing new ('empty') was judged by the tracks known back then, and the
         # deleted ones may have been those: let the same archive be looked at once more.
         for release in self.db.list(statuses=["empty"], limit=100_000):
@@ -1759,28 +1741,6 @@ class Controller:
             if release.staging_path:  # the staged copy of an approval that was cut short after it was recorded
                 logger.info("Removing the leftover staged copy of approved release %s", release.id)
                 await self._drop_staging(release)
-        await self._upgrade_legacy_pending()
-
-    async def _upgrade_legacy_pending(self) -> None:
-        """Give releases that 0.1 left pending the 0.2 name hygiene (hidden entries, listable names).
-
-        0.1 did not clean such names, and approval does not either, so the files would reach the
-        library under names the sync API refuses to list. Their report has no ``renamed`` key.
-        """
-        for release in self.db.list(statuses=["pending"], limit=100_000):
-            if "renamed" in release.report or release.library_path or not release.staging_path:
-                continue
-            content = Path(release.staging_path) / "content"
-            if not await asyncio.to_thread(content.is_dir):
-                continue
-            async with self._lock(release.id):
-                try:
-                    report = await asyncio.to_thread(_repair_legacy, content, release.report)
-                except Exception:  # noqa: BLE001
-                    logger.exception("Could not bring pending release %s up to date", release.id)
-                    continue
-                self.db.update(release.id, report=report)
-                logger.info("Brought pending release %s (%s) up to the current name rules", release.id, release.name)
 
     async def run(self, stop: asyncio.Event) -> None:
         """Main loop: recover and index, then scan and expire every ``scan_interval`` seconds

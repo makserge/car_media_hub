@@ -18,6 +18,7 @@ from car_media_hub.browser import BROWSER_KEY
 from car_media_hub.config import Config, load_config, path_relation
 from car_media_hub.db import Database
 from car_media_hub.ha import HAClient
+from car_media_hub.vehicle_export import install_lovelace, republish_loop
 from car_media_hub.diskspace import min_free_bytes
 from car_media_hub.build_info import build_info
 from car_media_hub.charger_refresh import ChargerRefresher
@@ -195,6 +196,9 @@ async def check_library(cfg: Config) -> bool:
     return bool(missing)
 
 
+EVENT_HA_STARTED = "homeassistant_started"  # Home Assistant forgot every REST state: publish them again
+
+
 async def supervise(name: str, factory: Callable[[], Awaitable[None]], stop: asyncio.Event, *,
                     min_delay: float = 10.0, max_delay: float = 600.0) -> None:
     """Run ``factory()`` until ``stop`` is set; restart it with backoff when it fails or ends early.
@@ -247,7 +251,9 @@ def make_region_manager(cfg: Config) -> RegionManager:
     """The offline map regions manager: uploads and imports keep ``min_free_space_gb`` free, like the music pipeline."""
     return RegionManager(
         cfg.region_storage_dir, cfg.region_max_file_mb * 1024 * 1024, min_free=min_free_bytes(cfg),
-        import_timeout=cfg.region_import_max_hours * 3600, transfer_gzip=cfg.region_transfer_gzip,
+        import_timeout=cfg.region_import_max_hours * 3600, store_compressed=cfg.region_store_compressed,
+        plain_on_demand=cfg.region_plain_on_demand, plain_ttl_s=cfg.region_plain_ttl_min * 60.0,
+        plain_cache_bytes=cfg.region_plain_cache_gb * 1024 ** 3,
     )
 
 
@@ -346,18 +352,44 @@ async def amain() -> None:
             await web.TCPSite(runner, WEB_HOST, WEB_PORT).start()
             logger.info("Car Media and Trips started (web UI on port %d)", WEB_PORT)
 
+            kick = asyncio.Event()  # set when Home Assistant has (re)started: it forgot every REST state
+
+            async def on_event(event_type: str, data: dict) -> None:
+                if event_type == EVENT_HA_STARTED:
+                    kick.set()
+                else:
+                    await controller.handle_event(event_type, data)
+
+            async def republish() -> None:
+                if sync_server is None:
+                    return
+                if sync_server.publisher is not None:
+                    await sync_server.publisher.publish()
+                if sync_server.vehicle is not None:
+                    await sync_server.vehicle.publish()
+
+            vehicle = sync_server.vehicle
+            if vehicle is not None and vehicle.enabled:
+                install_lovelace(Path("/share/car_media_hub"))
+
             tasks = [
+                asyncio.create_task(
+                    supervise("republish", lambda: republish_loop(republish, stop, kick), stop), name="republish"),
                 asyncio.create_task(
                     supervise("controller", lambda: controller.run(stop), stop), name="controller"),
                 asyncio.create_task(
                     supervise(
                         "ha-events",
-                        lambda: ha.listen_events([EVENT_MOBILE_ACTION, EVENT_DECISION],
-                                                 controller.handle_event, stop),
+                        lambda: ha.listen_events([EVENT_MOBILE_ACTION, EVENT_DECISION, EVENT_HA_STARTED],
+                                                 on_event, stop),
                         stop),
                     name="ha-events",
                 ),
             ]
+            if vehicle is not None and vehicle.enabled:
+                tasks.append(asyncio.create_task(
+                    supervise("vehicle-maintenance", lambda: vehicle.run_maintenance(stop), stop),
+                    name="vehicle-maintenance"))
             stop_task = asyncio.create_task(stop.wait(), name="stop")
             done, _ = await asyncio.wait([*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED)
             for task in done:

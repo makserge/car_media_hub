@@ -15,6 +15,7 @@ could swap the file after the safety checks) and only understands ``If-Range`` w
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import re
 import socket
@@ -133,6 +134,35 @@ def abort(request: web.Request) -> None:
         transport.abort()
 
 
+class PartsFile:
+    """Several opened files read as one byte stream (the parts of a split stored file, in order).
+
+    ``parts`` is ``[(file object, size), ...]``. :meth:`locate` maps an offset of the whole stream to the part holding it;
+    a segment sent by :class:`SendfileResponse` never crosses a part boundary.
+    """
+
+    def __init__(self, parts: list[tuple[Any, int]]) -> None:
+        self.parts = parts
+        self._ends: list[int] = []
+        total = 0
+        for _, size in parts:
+            total += size
+            self._ends.append(total)
+        self.size = total
+
+    def locate(self, offset: int) -> tuple[Any, int, int]:
+        """(file object, offset inside it, bytes left in that part from ``offset``)."""
+        index = bisect.bisect_right(self._ends, offset)
+        if index >= len(self.parts):
+            raise OSError("offset behind the end of the file")
+        start = self._ends[index - 1] if index else 0
+        return self.parts[index][0], offset - start, self._ends[index] - offset
+
+    def close(self) -> None:
+        for fobj, _ in self.parts:
+            fobj.close()
+
+
 class SendfileResponse(web.StreamResponse):
     """A response whose body is ``count`` bytes of ``fobj`` from ``offset``, sent without copying through Python.
 
@@ -169,6 +199,8 @@ class SendfileResponse(web.StreamResponse):
                 if transport is None:
                     raise ConnectionResetError("connection lost")
                 part = min(size if USE_SENDFILE else READ_CHUNK, left)
+                if isinstance(self._fobj, PartsFile):
+                    part = min(part, self._fobj.locate(offset)[2])  # never across a part boundary
                 if part == left and self._stream is not None:
                     self._stream.finishing_now()
                 began = time.monotonic()
@@ -209,21 +241,23 @@ class SendfileResponse(web.StreamResponse):
             raise ConnectionResetError(str(exc)) from exc
 
     async def _send_part(self, request: web.Request, offset: int, count: int) -> int:
+        fobj, local = (self._fobj.locate(offset)[:2]) if isinstance(self._fobj, PartsFile) else (self._fobj, offset)
         if not USE_SENDFILE:
-            return await self._copy_part(offset, count)
+            return await self._copy_part(local, count, fobj)
         loop = asyncio.get_running_loop()
         try:
-            return int(await loop.sendfile(request.transport, self._fobj, offset, count))
+            return int(await loop.sendfile(request.transport, fobj, local, count))
         except NotImplementedError:  # loop.sendfile falls back by itself; this covers a transport that cannot do either
-            return await self._copy_part(offset, count)
+            return await self._copy_part(local, count, fobj)
 
-    async def _copy_part(self, offset: int, count: int) -> int:
+    async def _copy_part(self, offset: int, count: int, fobj: Any = None) -> int:
         """The body without sendfile: 1 MiB reads in a worker thread, written through the response."""
+        fobj = self._fobj if fobj is None else fobj
         loop = asyncio.get_running_loop()
         left = count
-        await loop.run_in_executor(None, self._fobj.seek, offset)
+        await loop.run_in_executor(None, fobj.seek, offset)
         while left:
-            chunk = await loop.run_in_executor(None, self._fobj.read, min(READ_CHUNK, left))
+            chunk = await loop.run_in_executor(None, fobj.read, min(READ_CHUNK, left))
             if not chunk:
                 break
             await self.write(chunk)

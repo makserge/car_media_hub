@@ -180,7 +180,7 @@ def _page(title: str, root: str, active: str, body: str, head: str = "", scripts
         '<meta name="color-scheme" content="light dark">\n'
         f"<title>{_e(title)}</title>\n<style>{_CSS}</style>\n{SESSION_GUARD_TAG}\n{head}</head><body>\n"
         "<h1>Car Media and Trips</h1>\n"
-        f'<nav>{link("review", root, "Media")}{link("trips", root + "trips", "Trips")}{link("regions", root + "regions", "Regions")}</nav>\n'
+        f'<nav>{link("review", root, "Media")}{link("trips", root + "trips", "Trips")}{link("vehicle", root + "vehicle", "Vehicle")}{link("regions", root + "regions", "Regions")}</nav>\n'
         f"{body}\n<script>{_TIME_JS}</script>\n{scripts}</body></html>\n"
     )
 
@@ -351,9 +351,11 @@ def render_trip(trip: dict[str, Any], sample_count: int) -> str:
     ])
     shape = trip.get("shape") or ""
     note = "" if shape else (
-        '<div class="note">No track was uploaded; enable <b>Include route track</b> in the car app. '
+        '<div class="note">No track was uploaded for this trip. In the car app switch on <b>Include the driven route</b> '
+        "(Settings, Trips): the app then sends the track of this trip again if it still has it. "
         "The dashed line only connects start and end.</div>")
-    head = ('<link rel="stylesheet" href="../static/leaflet/leaflet.min.css">\n'
+    head = ('<meta name="cmh-root" content="../">\n'
+            '<link rel="stylesheet" href="../static/leaflet/leaflet.min.css">\n'
             '<script src="../static/leaflet/leaflet.min.js"></script>\n')
     body = (
         '<p><a href="../trips">&larr; All trips</a></p>'

@@ -369,19 +369,6 @@ def open_private_dir(parent_fd: int, name: str, owner: tuple[int, int] | None, m
     raise OSError(f"could not create {name} safely")
 
 
-def _fix_owner_tree(top_fd: int, ids: tuple[int, int]) -> None:
-    """Hand files that an older run left behind (root-owned) to the browser user. Descriptor based and never
-    following a link (``os.fwalk``); a file with more than one hard link is left alone."""
-    for _root, dirs, files, root_fd in os.fwalk(".", dir_fd=top_fd, follow_symlinks=False):
-        for entry in (*dirs, *files):
-            try:
-                info = os.stat(entry, dir_fd=root_fd, follow_symlinks=False)
-                if info.st_uid != ids[0] and (stat.S_ISDIR(info.st_mode) or info.st_nlink == 1):
-                    os.chown(entry, ids[0], ids[1], dir_fd=root_fd, follow_symlinks=False)
-            except OSError:
-                pass
-
-
 def prepare_profile(profile: Path, ids: tuple[int, int] | None) -> None:
     """Create the profile folder (and its tmp/config/cache folders) owned by the browser user, mode 0700, without
     ever following a link the browser user planted. Blocking: run it off the loop.
@@ -399,12 +386,42 @@ def prepare_profile(profile: Path, ids: tuple[int, int] | None) -> None:
         try:
             for sub in ("tmp", ".config", ".cache"):
                 os.close(open_private_dir(profile_fd, sub, ids, 0o700))
-            if ids is not None:
-                _fix_owner_tree(profile_fd, ids)
         finally:
             os.close(profile_fd)
     finally:
         os.close(parent_fd)
+
+
+def foreign_profile_entry(profile: Path, ids: tuple[int, int] | None, limit: int = 2000) -> tuple[str, int] | None:
+    """(name, uid) of the first entry in the profile (two levels deep, links are not followed) that does not belong to
+    the browser user, or None. Chromium cannot use a profile whose files another user wrote: it exits at start, and
+    the reason is then named instead of a bare exit code. Nothing is changed here. Blocking."""
+    if not ids or not hasattr(os, "lstat"):
+        return None
+    seen = 0
+    try:
+        with os.scandir(profile) as top:
+            for entry in top:
+                names = [entry.name]
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        with os.scandir(entry.path) as inner:
+                            names += [f"{entry.name}/{e.name}" for e in inner]
+                    except OSError:
+                        pass
+                for name in names:
+                    seen += 1
+                    if seen > limit:
+                        return None
+                    try:
+                        uid = os.lstat(os.path.join(profile, name)).st_uid
+                    except OSError:
+                        continue
+                    if uid != ids[0]:
+                        return name, uid
+    except OSError:
+        return None
+    return None
 
 
 def prepare_incoming(root: Path, ids: tuple[int, int] | None, name: str = "dl") -> Path:

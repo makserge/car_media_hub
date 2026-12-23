@@ -19,6 +19,7 @@ from car_media_hub.diskspace import NoSpaceError
 from car_media_hub.regions_web import register_region_pages
 from car_media_hub.session_guard import SESSION_GUARD_TAG
 from car_media_hub.trips_web import register_trip_pages
+from car_media_hub.vehicle_web import register_vehicle_pages
 
 log = logging.getLogger(__name__)
 
@@ -66,8 +67,40 @@ async def ip_middleware(request: web.Request, handler: Callable[[web.Request], A
     """Only the Supervisor ingress proxy may talk to us (unless disabled for dev/tests)."""
     if os.environ.get("CAR_MEDIA_HUB_ALLOW_ANY_IP") != "1" and request.remote != INGRESS_IP:
         log.warning("Rejected request from %s", request.remote)
-        return web.Response(status=403, text="Forbidden")
+        return web.json_response({"ok": False, "error": "Forbidden"}, status=403, headers={"Cache-Control": "no-store"})
     return await handler(request)
+
+
+def _wants_json(request: web.Request) -> bool:
+    path = request.path
+    return "/api/" in path or path.endswith(".json") or path.endswith("/ping") or "application/json" in request.headers.get("Accept", "")
+
+
+@web.middleware
+async def json_errors_middleware(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]):
+    """Errors of fetch endpoints are JSON ``{"ok": false, "error": ...}`` (the page script tells them from an HTML 401/403 page of
+    Home Assistant); pages keep their plain text answers. Redirects and successes pass untouched."""
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        if exc.status < 400 or not _wants_json(request) or exc.content_type == "application/json":
+            raise
+        return web.json_response({"ok": False, "error": exc.reason or "error"}, status=exc.status, headers={"Cache-Control": "no-store"})
+    except Exception:  # noqa: BLE001
+        if not _wants_json(request):
+            raise
+        log.exception("unhandled error in %s", request.path)
+        return web.json_response({"ok": False, "error": "internal error"}, status=500, headers={"Cache-Control": "no-store"})
+    if response.status >= 400 and _wants_json(request) and not isinstance(response, web.FileResponse)             and getattr(response, "content_type", "") in ("text/plain", "text/html") and getattr(response, "body", None) is not None:
+        text = response.text if hasattr(response, "text") else ""
+        return web.json_response({"ok": False, "error": (text or response.reason or "error")[:200]}, status=response.status,
+                                 headers={"Cache-Control": "no-store"})
+    return response
+
+
+async def ping(request: web.Request) -> web.Response:
+    """Tiny liveness / session probe of the page script (GET and HEAD, same checks as every ingress route)."""
+    return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- rendering
@@ -206,7 +239,7 @@ table.sources th,table.sources td{text-align:left;padding:4px 8px 4px 0;border-b
 .entry .name button.toggle{cursor:pointer;font-weight:600}
 </style>@@GUARD@@</head><body>
 <h1>Car Media and Trips</h1>
-<nav class="nav"><a class="on" href="./">Media</a><a href="trips">Trips</a><a href="regions">Regions</a></nav>
+<nav class="nav"><a class="on" href="./">Media</a><a href="trips">Trips</a><a href="vehicle">Vehicle</a><a href="regions">Regions</a></nav>
 
 <div class="cols">
 <div class="col-main">
@@ -252,6 +285,7 @@ table.sources th,table.sources td{text-align:left;padding:4px 8px 4px 0;border-b
 <div class="panel" id="feed-box">
 <h2>RSS feed</h2>
 <div class="row"><span class="sub grow" id="feed-line">Loading feed&hellip;</span><button class="small" id="feed-refresh">Refresh</button></div>
+<p class="error" id="feed-note" hidden></p>
 <div id="feed"></div>
 </div>
 </div>
@@ -627,9 +661,26 @@ function safeHref(u){
   if (typeof u !== 'string' || !u) return '';
   try { var p = new URL(u, location.href); return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : ''; } catch (e) { return ''; }
 }
+function openFeedItem(base, source, id){
+  var w = null;
+  fetch(base + '&json=1', {cache: 'no-store'}).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(j){
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      return j;
+    });
+  }).then(function(j){
+    if (j.ad && !confirm('The link of this item leads to an advertising or tracking page' + (j.reason ? ' (' + j.reason + ')' : '') + '. Open the original link anyway?')) return;
+    if (j.url && /^https?:/i.test(j.url)) window.open(j.url, '_blank', 'noopener,noreferrer');
+  }).catch(function(e){ alert('Could not open the item: ' + (e && e.message || e)); });
+}
 function loadFeed(){
   api('api/feed').then(function(d){
     browserOn = !!d.browser;
+    /* switched on but it cannot run in this image (no Chromium, no browser user, no sandbox): said here, and the items
+       open in your own browser instead of in a viewer that could show nothing */
+    var note = $('feed-note');
+    note.textContent = d.browser_problem ? 'The embedded browser is switched on (browser_enabled) but cannot run here: ' + d.browser_problem + '. Until then the items open in your own browser.' : '';
+    note.hidden = !d.browser_problem;
     renderFeed(d.sources || []);
   }).catch(function(err){
     $('feed-line').textContent = 'Could not read the feed: ' + err.message;
@@ -655,7 +706,15 @@ function renderFeed(sources){
       a.className = 'feedlink name';
       var link = safeHref(it.link);
       if (link && !browserOn){
-        a.href = link; a.target = '_blank'; a.rel = 'noopener noreferrer nofollow';
+        /* the add-on follows the tracker / advertising chain itself and redirects to the real page */
+        a.href = 'api/feed/go?src=' + encodeURIComponent(src.source) + '&item=' + encodeURIComponent(it.id);
+        a.rel = 'noopener noreferrer nofollow';
+        /* the request must carry the ingress session: a new window (Companion app: the external browser) has no cookie and gets 401,
+           so the add-on is asked from this page and only the final external address is opened */
+        a.addEventListener('click', function(ev){
+          ev.preventDefault();
+          openFeedItem(a.href, src.source, it.id);
+        });
       } else if (link){
         var viewerHref = 'viewer?src=' + encodeURIComponent(src.source) + '&item=' + encodeURIComponent(it.id) + '&url=' + encodeURIComponent(link) + '&n=';
         a.href = viewerHref + Date.now();
@@ -722,6 +781,9 @@ function loadDownloads(){
 setInterval(loadDownloads, 3000);
 loadDownloads();
 $('feed-refresh').addEventListener('click', loadFeed);
+/* coming back from the viewer (the Back button may show this page as it was kept): what the browser found out at its
+   start (no sandbox, too old) must be on the list now, not after Refresh */
+window.addEventListener('pageshow', function(ev){ if (ev.persisted) loadFeed(); });
 
 tick();
 loadFeed();
@@ -871,9 +933,10 @@ async def api_confirm_empty(request: web.Request) -> web.Response:
 
 def create_app(controller: Any, regions: Any = None, chargers: Any = None) -> web.Application:
     """Build the aiohttp application serving the ingress UI (``regions``: the RegionManager of the Regions page)."""
-    app = web.Application(middlewares=[ip_middleware])
+    app = web.Application(middlewares=[ip_middleware, json_errors_middleware])
     app[_CONTROLLER] = controller
     app.router.add_get("/", index)
+    app.router.add_get("/ping", ping)
     app.router.add_get("/api/releases", api_list)
     app.router.add_post("/api/releases/{id}/approve", _decision("approve"))
     app.router.add_post("/api/releases/{id}/decline", _decision("decline"))
@@ -884,6 +947,7 @@ def create_app(controller: Any, regions: Any = None, chargers: Any = None) -> we
     app.router.add_post("/api/library/delete", api_library_delete)
     app.router.add_post("/api/sync/confirm-empty", api_confirm_empty)
     register_trip_pages(app, lambda: controller.db)
+    register_vehicle_pages(app, lambda: controller.db)
     register_feed_pages(app, controller)
     register_region_pages(app, regions, chargers)
     register_browser_pages(app, controller)

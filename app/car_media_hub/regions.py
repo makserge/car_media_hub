@@ -1,17 +1,20 @@
 """Offline map regions: storage, manifests, hashing and the catalogue served to the car app.
 
-Layout (``region_storage_dir``, default ``/share/car_media_hub/regions``)::
+Layout (``region_storage_dir``, default ``/share/car_media_hub/regions``), the same folders the car app reads from a USB
+stick (see :mod:`car_media_hub.regions_store`)::
 
-    <regionId>/map.pmtiles  routing.tar  places.sqlite   (up to three files, none required except for the catalogue: map)
     <regionId>/manifest.json                              (name, bounds, version, source, license, routingGroup)
-    <regionId>/files.json                                 (add-on cache: size, mtime and sha256 of every file)
-    <regionId>/routing.tar.gz  places.sqlite.gz  transfer.json   (gzip transfer copies, option region_transfer_gzip:
-                                                          see :mod:`car_media_hub.regions_gzip`)
+    <regionId>/files.json                                 (portable descriptor, layout 1: plain size/sha256 and the stored
+                                                          objects with their parts; written last, atomically)
+    <regionId>/map.pmtiles  routing.tar.gz  places.sqlite.gz   (the stored objects; ``.gz.001`` ... when split)
+    <regionId>/.store-cache.json                          (add-on private: hashes of pending plain files, verified records)
 
-``RegionManager`` owns a snapshot of that folder (rebuilt on demand, after every change and every
-``RESCAN_SECONDS``), a single hash worker thread (so the first catalogue call on a 4 GB file never blocks the
-event loop; the catalogue says ``hashing`` with a progress until the hash is known) and the admin operations
-(create, delete, edit, upload, import from URL) used by :mod:`car_media_hub.regions_web`.
+A plain ``routing.tar`` / ``places.sqlite`` / ``map.pmtiles`` that is uploaded, imported or copied in without a descriptor entry
+is "pending plain": it is hashed, then stored by :class:`car_media_hub.regions_store.StoreWorker`. ``RegionManager`` owns a
+snapshot of that folder (rebuilt on demand, after every change and every ``RESCAN_SECONDS``), a single hash/verify worker
+thread (so the first catalogue call on a 4 GB file never blocks the event loop; the catalogue says ``hashing`` with a
+progress until the hash is known or a copied-in stored file is verified) and the admin operations (create, delete, edit,
+upload, import from URL) used by :mod:`car_media_hub.regions_web`.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ from typing import Any, Awaitable, Callable
 import aiohttp
 
 from .diskspace import NoSpaceError, ensure_free, human_bytes, is_no_space_error
+from .fileserve import PartsFile
 from .streams import STALL_SECONDS, Stream, StreamBudget  # noqa: F401 - STALL_SECONDS is re-exported
 
 log = logging.getLogger(__name__)
@@ -46,16 +50,14 @@ KINDS = ("map", "routing", "places")  # the order of the catalogue (the app sort
 FILE_NAMES = {"map": "map.pmtiles", "routing": "routing.tar", "places": "places.sqlite"}
 KIND_OF_FILE = {name: kind for kind, name in FILE_NAMES.items()}
 ALLOWED_FILES = frozenset(FILE_NAMES.values())
-# gzip transfer copies of the plain files (see regions_gzip.py): the app downloads these and installs the plain file
+# stored gzip objects (see regions_store.py): the app downloads these (``transfer``) and installs the plain file
 GZ_KINDS = ("routing", "places")
-GZ_NAMES = {"routing": "routing.tar.gz", "places": "places.sqlite.gz"}
-TRANSFER_FILES = {name: kind for kind, name in GZ_NAMES.items()}
-SERVED_FILES = ALLOWED_FILES | frozenset(TRANSFER_FILES)  # what /api/regions/files serves
-TRANSFER_META = "transfer.json"  # add-on cache of the sidecars (size, mtime, sha256, the plain file they were built from)
+GZ_NAMES = {kind: name + ".gz" for kind, name in FILE_NAMES.items()}
+KIND_OF_STORED = {name: kind for kind, name in GZ_NAMES.items()}
+SERVED_FILES = ALLOWED_FILES | frozenset(KIND_OF_STORED)  # what /api/regions/files serves
 # the name the app stores a file under (its folders are per kind, so these must be unique per region)
 CATALOGUE_NAMES = {"map": "{id}.pmtiles", "routing": "{id}-tiles.tar", "places": "{id}-places.sqlite"}
 MANIFEST = "manifest.json"
-HASH_CACHE = "files.json"
 WANT_FILE = "want.json"  # desired state for the car app: wanted, wantedAt, wantedSeq, wantedBy, removeRequested, removeAt, cancelled
 IMPORT_QUEUE = ".import-queue.json"  # in the regions folder (not a region id): the imports that are running or waiting
 DEVICES_DIR = ".devices"  # one JSON file per reporting device (never a valid region id)
@@ -92,6 +94,32 @@ class TransferInterrupted(RegionError):
     """A download that ended early (the connection broke); the part is kept and the transfer resumes."""
 
 
+class ServeRefusal(Exception):
+    """A file request that is answered with an error status (``error`` is the JSON error code, ``retry`` adds Retry-After)."""
+
+    def __init__(self, status: int, error: str, detail: str = "", retry: bool = False) -> None:
+        super().__init__(error)
+        self.status, self.error, self.detail, self.retry = status, error, detail, retry
+
+
+class _Changing(Exception):
+    """The file differs from what the snapshot hashed or verified (being written, replaced or still being checked)."""
+
+
+class OpenFile:
+    """What a file request serves: ``handle`` (a file object, or a :class:`PartsFile` over several parts) of ``size`` bytes."""
+
+    def __init__(self, handle: Any, handles: list[Any], size: int, etag: str, mtime: float, mtime_ns: int) -> None:
+        self.handle, self.handles, self.size, self.etag, self.mtime, self.mtime_ns = handle, handles, size, etag, mtime, mtime_ns
+
+    def close(self) -> None:
+        for h in self.handles:
+            try:
+                h.close()
+            except OSError:
+                pass
+
+
 # ------------------------------------------------------------------ small helpers
 
 
@@ -121,7 +149,7 @@ def read_small_json(path: Path) -> Any:
             os.close(fd)
     if len(raw) > MAX_JSON_BYTES:
         raise ValueError("file too large")
-    return json.loads(raw.decode("utf-8"))
+    return json.loads(raw.decode("utf-8-sig"))
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
@@ -133,7 +161,14 @@ def write_json_atomic(path: Path, data: Any) -> None:
             handle.write(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True).encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows only: a reader has the target open for a moment (never on the add-on's Linux)
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -257,13 +292,13 @@ def head_bytes_needed(kind: str) -> int:
     return {"routing": TAR_BLOCK, "map": PMTILES_HEADER, "places": SQLITE_HEADER}.get(kind, 16)
 
 
-def open_region_file(root: Path, region_id: str, name: str) -> Any:
+def open_member(root: Path, region_id: str, name: str) -> Any:
     """Open ``<root>/<region_id>/<name>`` for reading (blocking) without following a link at the folder or the file.
 
-    Only a valid id and one of the three file names (or a gzip transfer copy of one) are accepted. Raises OSError (also
-    for a link or a non-regular file), never returns anything but a regular file.
+    ``name`` is a plain file name (a stored part name taken from a validated descriptor). Raises OSError (also for a link
+    or a non-regular file), never returns anything but a regular file.
     """
-    if not valid_region_id(region_id) or name not in SERVED_FILES:
+    if not valid_region_id(region_id) or not name or "/" in name or "\\" in name or name.startswith("."):
         raise FileNotFoundError(name)
     directory = Path(root) / region_id
     if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
@@ -285,6 +320,13 @@ def open_region_file(root: Path, region_id: str, name: str) -> Any:
         raise
 
 
+def open_region_file(root: Path, region_id: str, name: str) -> Any:
+    """:func:`open_member` for one of the names ``/api/regions/files`` serves (plain names and stored gzip names)."""
+    if name not in SERVED_FILES:
+        raise FileNotFoundError(name)
+    return open_member(root, region_id, name)
+
+
 # ------------------------------------------------------------------ snapshot model
 
 
@@ -296,10 +338,16 @@ class FileInfo:
     mtime_ns: int
     sha256: str | None
     settling: bool = False
+    # a stored file (descriptor entry): ``size`` is the plain size, ``mtime_ns`` the newest part's, ``stamps`` the stamps of
+    # the parts when they are verified (None: not verified yet); a pending plain file has no entry. ``leftover`` is a plain
+    # file next to the stored object that equals it (the store worker deletes it)
+    entry: Any = None
+    stamps: tuple[tuple[int, ...], ...] | None = None
+    leftover: bool = False
 
     @property
     def etag(self) -> str:
-        """Strong ETag of the file: its SHA-256 in quotes (the file endpoint sends the same value)."""
+        """Strong ETag of the plain file: its SHA-256 in quotes (the file endpoint sends the same value)."""
         return f'"{self.sha256}"'
 
 
@@ -313,13 +361,8 @@ class Region:
     updated: float = 0.0
     want: dict[str, Any] = field(default_factory=dict)
     parts: list[dict[str, Any]] = field(default_factory=list)  # unfinished .upload-* / .import-* files
-    # gzip transfer copies (only with the option region_transfer_gzip): the valid ones by kind, the names of stale or
-    # orphaned ones on disk (deleted by the manager), the kinds recorded as "not worth it" for the current plain file,
-    # and whether any sidecar or transfer.json is on disk at all (all of it is deleted while the option is off)
-    transfers: dict[str, FileInfo] = field(default_factory=dict)
-    transfer_stale: list[str] = field(default_factory=list)
-    transfer_skipped: frozenset[str] = frozenset()
-    transfer_present: bool = False
+    foreign: bool = False  # files.json of a layout this add-on does not know: the files are ignored
+    legacy_transfer: bool = False  # an old transfer.json is on disk (cleaned up by the manager)
 
 
 def _stat_regular(path: Path) -> os.stat_result | None:
@@ -331,26 +374,13 @@ def _stat_regular(path: Path) -> os.stat_result | None:
 
 
 def read_hash_cache(directory: Path) -> dict[str, dict[str, Any]]:
-    try:
-        data = read_small_json(directory / HASH_CACHE)
-    except (OSError, ValueError):
-        return {}
-    files = data.get("files") if isinstance(data, dict) else None
-    if not isinstance(files, dict):
-        return {}
-    good = {}
-    for name, entry in files.items():
-        if (
-            name in ALLOWED_FILES and isinstance(entry, dict)
-            and isinstance(entry.get("size"), int) and isinstance(entry.get("mtime_ns"), int)
-            and isinstance(entry.get("sha256"), str) and SHA256_RE.fullmatch(entry["sha256"])
-        ):
-            good[name] = entry
-    return good
+    """Known SHA-256 hashes of pending plain files (size, mtime_ns, sha256 by file name): the private store cache, or an
+    old add-on's ``files.json`` hash cache until the one-time conversion replaced it (blocking)."""
+    return store.plain_hashes(directory, store.read_cache(directory), store.read_descriptor(directory))
 
 
 PART_RE = re.compile(r"\.(import|upload)-(map|routing|places)(?:-[0-9a-f]{8})?\.part")
-GZIP_PART_RE = re.compile(r"\.gzip-(routing|places)-[0-9a-f]{8}\.part")  # a gzip copy being built (regions_gzip.py)
+STORE_PART_RE = re.compile(r"\.store-(map|routing|places)-[0-9a-f]{8}\.\d{3}\.part")  # a stored object being written (regions_store.py)
 IMPORT_META_RE = re.compile(r"\.import-(map|routing|places)\.json")
 
 
@@ -455,11 +485,8 @@ def read_want(directory: Path, now: float) -> dict[str, Any]:
         return normalise_want(None, now)
 
 
-def scan_region_dir(root: Path, now: float, transfers: bool = False) -> tuple[list[Region], list[tuple[str, str]]]:
-    """Read every region folder below ``root`` (blocking). Returns (regions, files that still need a hash).
-
-    ``transfers``: also look at the gzip transfer copies (option ``region_transfer_gzip``); without it no region has any.
-    """
+def scan_region_dir(root: Path, now: float) -> tuple[list[Region], list[tuple[str, str]]]:
+    """Read every region folder below ``root`` (blocking). Returns (regions, files that still need a hash or a check)."""
     regions: list[Region] = []
     to_hash: list[tuple[str, str]] = []
     entries = sorted(os.scandir(root), key=lambda e: e.name)  # a missing or unreadable folder raises OSError
@@ -472,7 +499,7 @@ def scan_region_dir(root: Path, now: float, transfers: bool = False) -> tuple[li
         except OSError:
             continue
         directory = Path(entry.path)
-        region = _read_region(directory, entry.name, now, transfers)
+        region = _read_region(directory, entry.name, now)
         regions.append(region)
         for info in region.files.values():
             if info.sha256 is None and not info.settling:
@@ -480,22 +507,48 @@ def scan_region_dir(root: Path, now: float, transfers: bool = False) -> tuple[li
     return regions, to_hash
 
 
-def _adopt_legacy_names(directory: Path, region_id: str) -> None:
+def _adopt_builder_names(directory: Path, region_id: str) -> None:
     """``tools/build_region_pack.py`` names (``<id>.pmtiles``, ``<id>-tiles.tar``, ``<id>-places.sqlite``) become the
     canonical names when the canonical file is missing, so a pack folder can be copied as it is."""
     for kind, template in CATALOGUE_NAMES.items():
-        legacy = directory / template.format(id=region_id)
+        built = directory / template.format(id=region_id)
         canonical = directory / FILE_NAMES[kind]
-        if _stat_regular(legacy) is not None and _stat_regular(canonical) is None and not canonical.exists():
+        if _stat_regular(built) is not None and _stat_regular(canonical) is None and not canonical.exists():
             try:
-                os.rename(legacy, canonical)
-                log.info("Regions: %s: renamed %s to %s", region_id, legacy.name, canonical.name)
+                os.rename(built, canonical)
+                log.info("Regions: %s: renamed %s to %s", region_id, built.name, canonical.name)
             except OSError as exc:
-                log.warning("Regions: %s: cannot rename %s: %s", region_id, legacy.name, exc.strerror or exc)
+                log.warning("Regions: %s: cannot rename %s: %s", region_id, built.name, exc.strerror or exc)
 
 
-def _read_region(directory: Path, region_id: str, now: float, transfers: bool = False) -> Region:
-    _adopt_legacy_names(directory, region_id)
+def classify_file(
+    directory: Path, name: str, entry: Any, hashes: dict[str, dict[str, Any]], plain_st: os.stat_result | None,
+) -> tuple[str, Any, bool]:
+    """Which form of a file counts (blocking): ``("stored", part stats, leftover)``, ``("plain", plain stat, False)``,
+    ``("incomplete", None, False)`` (a descriptor entry whose parts are missing or short) or ``("none", None, False)``.
+
+    A plain file wins over a descriptor entry (it is a newer upload) unless it is a leftover: the entry is its in-place
+    identity object, or its hash and size equal the entry's.
+    """
+    if entry is None:
+        return ("plain", plain_st, False) if plain_st is not None else ("none", None, False)
+    parts = store.stat_parts(directory, entry)
+    if entry.in_place:
+        if parts is not None:
+            return "stored", parts, False
+        return ("plain", plain_st, False) if plain_st is not None else ("incomplete", None, False)
+    if plain_st is not None:
+        known = hashes.get(name)
+        same = (known is not None and known["size"] == plain_st.st_size and known["mtime_ns"] == plain_st.st_mtime_ns
+                and known["sha256"] == entry.sha256 and plain_st.st_size == entry.bytes)
+        if not (same and parts is not None):
+            return "plain", plain_st, False
+        return "stored", parts, True
+    return ("stored", parts, False) if parts is not None else ("incomplete", None, False)
+
+
+def _read_region(directory: Path, region_id: str, now: float) -> Region:
+    _adopt_builder_names(directory, region_id)
     problems: list[str] = []
     manifest_problem: str | None = None
     manifest_path = directory / MANIFEST
@@ -510,31 +563,51 @@ def _read_region(directory: Path, region_id: str, now: float, transfers: bool = 
             "id": region_id, "name": {"de": region_id, "en": region_id}, "bounds": None, "version": "",
             "source": "", "license": "", "created": "", "routingGroup": None,
         }
-    cache = read_hash_cache(directory)
+    desc = store.read_descriptor(directory)
+    cache = store.read_cache(directory)
+    hashes = store.plain_hashes(directory, cache, desc)
+    problems.extend(desc.problems)
     files: dict[str, FileInfo] = {}
     updated = mst.st_mtime if mst is not None else 0.0
     for kind in KINDS:
+        if desc.foreign:
+            break
         name = FILE_NAMES[kind]
         path = directory / name
-        st = _stat_regular(path)
-        if st is None:
-            if os.path.lexists(path):
-                problems.append(f"{name} is not a regular file (links and folders are ignored)")
-            continue
-        if st.st_size <= 0:
+        plain_st = _stat_regular(path)
+        if plain_st is None and os.path.lexists(path):
+            problems.append(f"{name} is not a regular file (links and folders are ignored)")
+        if plain_st is not None and plain_st.st_size <= 0:
             problems.append(f"{name} is empty and ignored")
+            plain_st = None
+        entry = desc.entries.get(name)
+        mode, st, leftover = classify_file(directory, name, entry, hashes, plain_st)
+        if mode == "incomplete":
+            problems.append(f"{name}: a stored part is missing or has the wrong size (incomplete, a copy in progress?)")
             continue
-        cached = cache.get(name)
-        sha = cached["sha256"] if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns else None
-        settling = sha is None and now - st.st_mtime < SETTLE_SECONDS
-        files[kind] = FileInfo(kind, name, st.st_size, st.st_mtime_ns, sha, settling)
-        updated = max(updated, st.st_mtime)
+        if mode == "none":
+            continue
+        if mode == "plain":
+            cached = hashes.get(name)
+            sha = cached["sha256"] if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns else None
+            settling = sha is None and now - st.st_mtime < SETTLE_SECONDS
+            files[kind] = FileInfo(kind, name, st.st_size, st.st_mtime_ns, sha, settling)
+            updated = max(updated, st.st_mtime)
+            continue
+        stamps = tuple(store.stamp(s_) for s_ in st)
+        newest = max(s_.st_mtime_ns for s_ in st)
+        rec = store.verified_record(cache, name, stamps)
+        if rec is not None and not rec["verified"]:
+            problems.append(f"{name} is damaged and not offered: {rec.get('problem') or 'it does not match files.json'}")
+            continue
+        verified = rec is not None
+        settling = not verified and now - newest / 1e9 < SETTLE_SECONDS
+        files[kind] = FileInfo(kind, name, entry.bytes, newest, entry.sha256 if verified else None, settling,
+                               entry, stamps if verified else None, leftover)
+        updated = max(updated, newest / 1e9)
     region = Region(region_id, manifest, manifest_problem, files, problems, updated, read_want(directory, now), _scan_parts(directory))
-    region.transfer_present = any(os.path.lexists(directory / n) for n in (*TRANSFER_FILES, TRANSFER_META))
-    if transfers and region.transfer_present:
-        from .regions_gzip import sidecars
-
-        region.transfers, region.transfer_stale, region.transfer_skipped = sidecars(directory, files)
+    region.foreign = desc.foreign
+    region.legacy_transfer = os.path.lexists(directory / store.LEGACY_TRANSFER)
     return region
 
 
@@ -577,8 +650,8 @@ def build_catalogue(
 ) -> dict[str, Any]:
     """The JSON document of ``GET /api/regions/catalogue`` (compatible with the app's ``regions.json`` v2).
 
-    Per file: ``kind``, ``name``, ``url``, ``bytes`` (``sizeBytes`` repeats it), ``sha256``, and for routing/places with a
-    valid gzip copy ``transfer: {encoding: "gzip", url, bytes, sha256}`` (of the ``.gz`` bytes). A region whose hash is not
+    Per file: ``kind``, ``name``, ``url``, ``bytes`` (``sizeBytes`` repeats it), ``sha256`` (of the plain file), and for a
+    file stored as gzip ``transfer: {encoding: "gzip", url, bytes, sha256}`` (of the whole stored stream). A region whose hash is not
     known yet has ``state: "hashing"``, ``files: []`` (the app parser skips an entry without files) and ``hashing`` with
     the progress of each file; only regions that have a map file are listed. ``install`` is true when the owner chose
     "Install on car app" (and the region is ready), ``remove`` when the owner chose "Remove from car app".
@@ -632,11 +705,13 @@ def build_catalogue(
                 "sizeBytes": info.size,
                 "sha256": info.sha256,
             }
-            gz = owner.transfers.get(kind)
-            if gz is not None and gz.sha256 and gz.size < info.size:
-                # optional, ignored by older apps (they download "url"): the gzip copy of the same file, which a newer app
-                # downloads instead and unpacks; url/bytes/sha256 above always describe the installed (plain) file
-                item["transfer"] = {"encoding": "gzip", "url": f"{FILES_URL}/{owner.id}/{gz.file}", "bytes": gz.size, "sha256": gz.sha256}
+            entry = info.entry
+            if entry is not None and entry.encoding == "gzip" and entry.storage_bytes < info.size:
+                # optional, ignored by older apps (they download "url", unpacked on demand): the stored gzip stream of the
+                # same file (all parts as one stream), which a newer app downloads instead and unpacks; url/bytes/sha256
+                # above always describe the installed (plain) file
+                item["transfer"] = {"encoding": "gzip", "url": f"{FILES_URL}/{owner.id}/{entry.stored_name}",
+                                    "bytes": entry.storage_bytes, "sha256": entry.storage_sha256}
             entry_files.append(item)
         arriving = [kind for kind in KINDS if (region.id, kind) in building and kind not in region.files]
         manifest = region.manifest
@@ -741,11 +816,39 @@ class HashWorker:
                 log.debug("Regions: after-hash callback failed", exc_info=True)
 
     def _hash_one(self, region_id: str, file: str) -> None:
+        """Hash a pending plain file, or verify a stored one (parts, whole stream, unpacked size and SHA-256)."""
         if file not in ALLOWED_FILES or not valid_region_id(region_id):
             return
         directory = self._root / region_id
-        path = directory / file
         for _attempt in range(3):
+            cache = store.read_cache(directory)
+            desc = store.read_descriptor(directory)
+            if desc.foreign:
+                return
+            entry = desc.entries.get(file)
+            hashes = store.plain_hashes(directory, cache, desc)
+            mode, found, _leftover = classify_file(directory, file, entry, hashes, _stat_regular(directory / file))
+            if mode == "stored":
+                stamps = tuple(store.stamp(s_) for s_ in found)
+                if store.verified_record(cache, file, stamps) is not None:
+                    return  # a rescan that raced with the previous run asked again
+                try:
+                    stamps_after = store.verify_entry(
+                        directory, entry, progress=lambda f: self._set_progress(region_id, file, f), stop=lambda: self._stopped)
+                except store.Aborted:
+                    if self._stopped:
+                        return
+                    continue  # changed (or incomplete) while it was read: once more
+                except store.VerifyError as exc:
+                    store.record_verified(directory, file, list(stamps), problem=str(exc))
+                    log.warning("Regions: %s/%s is damaged: %s", region_id, file, exc)
+                    return
+                store.record_verified(directory, file, stamps_after)
+                log.info("Regions: verified %s/%s (%s)", region_id, file, human_bytes(entry.storage_bytes))
+                return
+            if mode != "plain":
+                return
+            path = directory / file
             try:
                 fd = os.open(path, _flags())
             except OSError:
@@ -754,7 +857,7 @@ class HashWorker:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     return
-                known = read_hash_cache(directory).get(file)
+                known = hashes.get(file)
                 if known is not None and known["size"] == st.st_size and known["mtime_ns"] == st.st_mtime_ns:
                     return  # a rescan that raced with the previous run asked again: the hash of this very file is stored
                 digest = hashlib.sha256()
@@ -767,8 +870,7 @@ class HashWorker:
                             break
                         digest.update(chunk)
                         done += len(chunk)
-                        with self._lock:
-                            self._progress[(region_id, file)] = min(0.999, done / max(1, st.st_size))
+                        self._set_progress(region_id, file, done / max(1, st.st_size))
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -780,17 +882,17 @@ class HashWorker:
             return
         log.warning("Regions: %s/%s keeps changing, not hashed", region_id, file)
 
+    def _set_progress(self, region_id: str, file: str, value: float) -> None:
+        with self._lock:
+            self._progress[(region_id, file)] = min(0.999, value)
+
     def record(self, directory: Path, file: str, size: int, mtime_ns: int, sha: str) -> None:
         """Store a SHA-256 that is known already (blocking), e.g. computed while an import streamed the file."""
         self._store(directory, file, size, mtime_ns, sha)
 
     def _store(self, directory: Path, file: str, size: int, mtime_ns: int, sha: str) -> None:
         with self._file_lock:
-            cache = read_hash_cache(directory)
-            cache[file] = {"size": size, "mtime_ns": mtime_ns, "sha256": sha}
-            if not directory.is_dir():
-                return
-            write_json_atomic(directory / HASH_CACHE, {"version": 1, "files": cache})
+            store.update_cache(directory, lambda doc: doc["plain"].__setitem__(file, {"size": size, "mtime_ns": mtime_ns, "sha256": sha}))
 
 
 # ------------------------------------------------------------------ transfers (upload / import)
@@ -838,10 +940,11 @@ class RegionManager:
     def __init__(
         self, root: Path, max_file_bytes: int = 8192 * 1024 * 1024, *, min_free: int = FREE_RESERVE,
         clock: Callable[[], float] = time.time, import_policy: Any = None, import_timeout: float = IMPORT_MAX_SECONDS,
-        import_retry_delays: tuple[float, ...] = IMPORT_RETRY_DELAYS, transfer_gzip: bool = False,
+        import_retry_delays: tuple[float, ...] = IMPORT_RETRY_DELAYS, store_compressed: bool = False,
+        plain_on_demand: bool = True, plain_ttl_s: float = 3600.0, plain_cache_bytes: int = 12 * 1024 ** 3,
     ) -> None:
         self.root = Path(root)
-        self.transfer_gzip = transfer_gzip  # build and offer gzip transfer copies of routing/places (main.py: option)
+        self.store_compressed = store_compressed  # store routing/places as gzip (main.py: option region_store_compressed)
         self.import_retry_delays = import_retry_delays
         self._stopping = False
         self.max_file_bytes = max_file_bytes
@@ -852,10 +955,11 @@ class RegionManager:
         self._clock = clock
         self._import_policy = import_policy
         self._hasher = HashWorker(self.root, self._hash_done)
-        from .regions_gzip import GzipWorker
-
-        self._gzip = GzipWorker(self.root, self._hash_done, enabled=transfer_gzip, min_free=min_free,
-                                is_busy=lambda region, kind: (region, kind) in self._busy)
+        self._storer = store.StoreWorker(self.root, self._hash_done, compress=store_compressed, min_free=min_free,
+                                         is_busy=lambda region, kind: (region, kind) in self._busy)
+        # temporary plain copies of gzip stored files for car apps that ask for the plain name (outside the regions folder)
+        self._plain = store.PlainCache(self.root.parent / "plain-cache", self.root, enabled=plain_on_demand, ttl_s=plain_ttl_s,
+                                       max_bytes=plain_cache_bytes, min_free=min_free, clock=clock, on_change=self._hash_done)
         from .regions_devices import DeviceStore
 
         self.devices = DeviceStore(self.root / DEVICES_DIR, clock)
@@ -918,12 +1022,13 @@ class RegionManager:
 
     def _ensure_root(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        self._cleanup_stale_parts(gzip_all=True)  # nothing is compressed before the start: every .gzip-* temp is left over
+        self._cleanup_stale_parts(store_all=True)  # nothing is stored before the start: every .store-* temp is left over
+        self._plain.clear_all()  # a plain copy made for an older car app does not survive a restart
 
-    def _cleanup_stale_parts(self, busy: frozenset[tuple[str, str]] = frozenset(), gzip_all: bool = False) -> None:
+    def _cleanup_stale_parts(self, busy: frozenset[tuple[str, str]] = frozenset(), store_all: bool = False) -> None:
         """Delete unfinished ``.upload-*`` and ``.import-*`` files older than 24 h (blocking); running transfers stay.
 
-        Unfinished gzip temps (``.gzip-<kind>-<hex>.part``) go after 24 h too, and all of them with ``gzip_all`` (start).
+        Unfinished store temps (``.store-<kind>-<hex>.NNN.part``) go after 24 h too, and all of them with ``store_all`` (start).
         """
         now = self._clock()
         try:
@@ -936,7 +1041,7 @@ class RegionManager:
             except OSError:
                 continue
             for entry in entries:
-                gzip_temp = GZIP_PART_RE.fullmatch(entry.name) is not None
+                gzip_temp = STORE_PART_RE.fullmatch(entry.name) is not None
                 match = PART_RE.fullmatch(entry.name) or IMPORT_META_RE.fullmatch(entry.name)
                 if match is None and not gzip_temp:
                     continue
@@ -945,7 +1050,7 @@ class RegionManager:
                 kind = match.group(match.lastindex) if match is not None else ""
                 try:
                     st = entry.stat(follow_symlinks=False)
-                    if not (gzip_temp and gzip_all) and now - st.st_mtime <= STALE_PART_SECONDS:
+                    if not (gzip_temp and store_all) and now - st.st_mtime <= STALE_PART_SECONDS:
                         continue
                     if entry.name.endswith(".json") and os.path.lexists(directory / f".import-{kind}.part"):
                         continue  # the meta file goes together with its part
@@ -971,7 +1076,8 @@ class RegionManager:
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
         await asyncio.to_thread(self._hasher.stop)
-        await asyncio.to_thread(self._gzip.stop)
+        await asyncio.to_thread(self._storer.stop)
+        await asyncio.to_thread(self._plain.stop)
 
     async def _rescan_loop(self) -> None:
         while True:
@@ -1013,7 +1119,7 @@ class RegionManager:
             self._dirty = False
             await asyncio.to_thread(self._cleanup_stale_parts, frozenset(self._busy))
             try:
-                regions, to_hash = await asyncio.to_thread(scan_region_dir, self.root, now, self.transfer_gzip)
+                regions, to_hash = await asyncio.to_thread(scan_region_dir, self.root, now)
                 to_hash = self._adjust_settling(regions)
             except OSError as exc:
                 self._ready_error = f"cannot read {self.root}: {exc.strerror or exc}"
@@ -1023,46 +1129,34 @@ class RegionManager:
                 self._ready_error = ""
             for region_id, file in to_hash:
                 self._hasher.submit(region_id, file)
-            await self._transfer_upkeep(regions)
+            await self._store_upkeep(regions)
             self._snapshot = regions
             self._snapshot_at = now
             self._generation += 1
             return regions
 
-    async def _transfer_upkeep(self, regions: list[Region]) -> None:
-        """Gzip transfer copies after a scan: delete the stale ones (all of them while the option is off) and ask the
-        gzip worker for the missing ones of hashed, settled routing/places files that no upload or import writes."""
-        from . import regions_gzip
-
+    async def _store_upkeep(self, regions: list[Region]) -> None:
+        """After a scan: ask the store worker for every hashed, settled plain file that is not stored yet (and for plain
+        leftovers of verified stored files), remove the old sidecars nobody describes, expire plain copies."""
         for region in regions:
-            if region.transfer_present and (not self.transfer_gzip or region.transfer_stale):
+            if region.foreign:
+                continue
+            pending = {k for k, f in region.files.items() if f.entry is None}
+            if region.legacy_transfer and not pending & set(GZ_KINDS):
                 try:
-                    await asyncio.to_thread(self._gzip.sweep, region.id, not self.transfer_gzip)
+                    await asyncio.to_thread(store.cleanup_legacy, self.root / region.id, set())
                 except OSError:
-                    log.warning("Regions: cannot clean the compressed copies of %s", region.id, exc_info=True)
-                region.transfer_stale = []
-        if not self.transfer_gzip:
-            return
-        # a routing file of a region whose group takes the routing file of another region is never offered: not compressed
-        providers: dict[str, str] = {}
-        for region in regions:
-            group = region.manifest.get("routingGroup")
-            if group and "routing" in region.files and group not in providers:
-                providers[group] = region.id
-        for region in regions:
-            group = region.manifest.get("routingGroup")
-            for kind in GZ_KINDS:
-                info = region.files.get(kind)
-                if (info is None or info.sha256 is None or info.settling or info.size < regions_gzip.MIN_BYTES
-                        or kind in region.transfers or kind in region.transfer_skipped or (region.id, kind) in self._busy):
+                    log.warning("Regions: cannot clean the old compressed copies of %s", region.id, exc_info=True)
+            for kind, info in region.files.items():
+                if (info.entry is not None and not info.leftover) or info.sha256 is None or info.settling:
                     continue
-                if kind == "routing" and group and providers.get(group) != region.id:
+                if (region.id, kind) in self._busy or self._storer.backing_off(region.id, kind):
                     continue
-                if "map" not in region.files:
-                    continue  # never offered by the catalogue: not worth the CPU and the disk
-                if self._gzip.backing_off(region.id, kind):
-                    continue  # the last build of this file failed after real work: wait before the next one
-                self._gzip.submit(region.id, kind)
+                self._storer.submit(region.id, kind)
+        try:
+            await asyncio.to_thread(self._plain.sweep)
+        except OSError:
+            log.debug("Regions: plain cache sweep failed", exc_info=True)
 
     def _adjust_settling(self, regions: list[Region]) -> list[tuple[str, str]]:
         """Apply the settle rules that need memory: a file whose size or mtime differs from the previous scan is still
@@ -1093,36 +1187,111 @@ class RegionManager:
             return
         self._trusted[(region_id, file)] = (st.st_size, st.st_mtime_ns)
 
-    async def servable(self, region_id: str, name: str, st: os.stat_result) -> FileInfo | None:
-        """The snapshot entry when the open file (``st``) is the hashed file: same size and mtime as the one whose
-        SHA-256 is known, else None.
+    async def open_file(self, region_id: str, name: str) -> "OpenFile":
+        """Open what ``GET /api/regions/files/<id>/<name>`` serves, or raise :class:`FileNotFoundError` (404) or
+        :class:`ServeRefusal` (503). The cached snapshot answers first, so a file request never waits for a rescan (a rescan
+        that is due runs in the background); only a mismatch drops the snapshot and looks once more.
 
-        The cached snapshot answers first, so a file request never waits for a rescan (a rescan that is due runs in the
-        background). Only a mismatch drops the snapshot and looks once more (the file may just have changed or been hashed).
+        Names: a plain name (the pending plain file, a stored identity object, or the plain copy of a gzip object made on
+        demand for an older app) and the stored gzip names (``routing.tar.gz`` ...: the stored stream, all parts as one).
         """
-        info = self._servable_cached(region_id, name, st)
-        if info is not None:
-            self._refresh_soon()
-            return info
+        if name in ALLOWED_FILES:
+            kind, stored = KIND_OF_FILE[name], False
+        elif name in KIND_OF_STORED:
+            kind, stored = KIND_OF_STORED[name], True
+        else:
+            raise FileNotFoundError(name)
+        info = None
         for attempt in (0, 1):
-            for region in await self.snapshot():
-                if region.id != region_id:
-                    continue
-                info = _served_info(region, name)
-                if info is not None and info.sha256 and info.size == st.st_size and info.mtime_ns == st.st_mtime_ns:
-                    return info
+            if attempt == 0 and self._snapshot is not None:
+                regions = self._snapshot
+                self._refresh_soon()
+            else:
+                regions = await self.snapshot()
+            region = next((r for r in regions if r.id == region_id), None)
+            info = region.files.get(kind) if region is not None else None
+            if info is not None:
+                try:
+                    return await self._open_info(region_id, name, info, stored)
+                except _Changing:
+                    pass
             if attempt == 0:
                 self.invalidate()
-        return None
+        if info is None:
+            raise FileNotFoundError(name)
+        raise ServeRefusal(503, "file_changing", retry=True)
 
-    def _servable_cached(self, region_id: str, name: str, st: os.stat_result) -> FileInfo | None:
-        for region in self._snapshot or []:
-            if region.id != region_id:
-                continue
-            info = _served_info(region, name)
-            if info is not None and info.sha256 and info.size == st.st_size and info.mtime_ns == st.st_mtime_ns:
-                return info
-        return None
+    async def _open_info(self, region_id: str, name: str, info: FileInfo, stored: bool) -> "OpenFile":
+        entry = info.entry
+        if entry is None:  # a pending plain file: served when its hash is known and it is the hashed file
+            if stored:
+                raise FileNotFoundError(name)
+            handle = await asyncio.to_thread(open_member, self.root, region_id, name)
+            try:
+                st = os.fstat(handle.fileno())
+                if not (info.sha256 and info.size == st.st_size and info.mtime_ns == st.st_mtime_ns):
+                    raise _Changing()
+            except BaseException:
+                handle.close()
+                raise
+            return OpenFile(handle, [handle], st.st_size, info.etag, st.st_mtime, st.st_mtime_ns)
+        if stored and (entry.encoding != "gzip" or name != entry.stored_name):
+            raise FileNotFoundError(name)
+        if info.sha256 is None or info.stamps is None:
+            raise _Changing()  # still being verified (or copied)
+        if not stored and entry.encoding == "gzip":
+            return await self._open_plain_copy(region_id, name, entry)
+        handles, stats = await asyncio.to_thread(self._open_parts, region_id, entry)
+        try:
+            if tuple(store.stamp(s_) for s_ in stats) != info.stamps:
+                raise _Changing()
+        except BaseException:
+            for h in handles:
+                h.close()
+            raise
+        newest = max(stats, key=lambda s_: s_.st_mtime_ns)
+        size = entry.storage_bytes if stored else entry.bytes
+        sha = entry.storage_sha256 if stored else entry.sha256
+        handle = handles[0] if len(handles) == 1 else PartsFile([(h, p.bytes) for h, p in zip(handles, entry.parts)])
+        return OpenFile(handle, handles, size, f'"{sha}"', newest.st_mtime, newest.st_mtime_ns)
+
+    def _open_parts(self, region_id: str, entry: Any) -> tuple[list[Any], list[os.stat_result]]:
+        handles: list[Any] = []
+        stats: list[os.stat_result] = []
+        try:
+            for part in entry.parts:
+                h = open_member(self.root, region_id, part.file)
+                handles.append(h)
+                st = os.fstat(h.fileno())
+                if st.st_size != part.bytes:
+                    raise _Changing()
+                stats.append(st)
+        except OSError:
+            for h in handles:
+                h.close()
+            raise FileNotFoundError(entry.stored_name) from None
+        except BaseException:
+            for h in handles:
+                h.close()
+            raise
+        return handles, stats
+
+    async def _open_plain_copy(self, region_id: str, name: str, entry: Any) -> "OpenFile":
+        """An older car app asks for the plain name of a gzip stored file: the plain copy when it is ready, else it is made."""
+        state, value = await asyncio.to_thread(self._plain.lookup, region_id, name, entry)
+        if state == "preparing":
+            raise ServeRefusal(503, "plain_preparing", "the plain file is being prepared, try again", retry=True)
+        if state != "ready":
+            raise ServeRefusal(503, "plain_unavailable", "update the app (it asks for the uncompressed file)")
+        try:
+            handle = await asyncio.to_thread(store.open_read, value)
+        except OSError:
+            raise ServeRefusal(503, "plain_preparing", "the plain file is being prepared, try again", retry=True) from None
+        st = os.fstat(handle.fileno())
+        if st.st_size != entry.bytes:
+            handle.close()
+            raise ServeRefusal(503, "plain_preparing", "the plain file is being prepared, try again", retry=True)
+        return OpenFile(handle, [handle], st.st_size, f'"{entry.sha256}"', st.st_mtime, st.st_mtime_ns)
 
     def _snapshot_due(self, now: float) -> bool:
         snap = self._snapshot
@@ -1193,11 +1362,14 @@ class RegionManager:
                     "kind": kind, "file": info.file, "present": True, "size": info.size, "sha256": info.sha256,
                     "state": state, "progress": self._hasher.progress(region.id, info.file) if state == "hashing" else None,
                     "busy": (region.id, kind) in self._busy, "transfer": self._transfer_view(region, kind),
+                    "plainCopy": self._plain.state(region.id, info.file) if info.entry is not None and info.entry.encoding == "gzip" else None,
                 })
             items.append({
                 "id": region.id, "manifest": region.manifest, "manifestProblem": region.manifest_problem,
                 "problems": region.problems, "files": files,
-                "totalBytes": sum(f.size for f in region.files.values()), "updatedAt": _iso(region.updated) if region.updated else "",
+                "totalBytes": sum(f.size for f in region.files.values()),
+                "storedBytes": sum(f.entry.storage_bytes if f.entry is not None else f.size for f in region.files.values()),
+                "updatedAt": _iso(region.updated) if region.updated else "",
                 "wanted": region.want.get("wanted", False), "wantedAt": region.want.get("wantedAt", ""),
                 "installOrder": order.get(region.id, 0),
                 "wantedBy": region.want.get("wantedBy", ""), "removeRequested": region.want.get("removeRequested", False),
@@ -1224,18 +1396,16 @@ class RegionManager:
         }
 
     def _transfer_view(self, region: Region, kind: str) -> dict[str, Any] | None:
-        """What the Regions page shows of the gzip copy of a file: ready (size), building (progress) or skipped."""
-        if not self.transfer_gzip or kind not in GZ_KINDS:
-            return None
-        gz = region.transfers.get(kind)
-        if gz is not None:
-            return {"state": "ready", "size": gz.size}
-        done = self._gzip.progress(region.id, kind)
+        """What the Regions page shows of the stored form of a file: being stored (progress) or the stored object."""
+        done = self._storer.progress(region.id, kind)
         if done is not None:
             return {"state": "building", "progress": round(done, 3)}
-        if kind in region.transfer_skipped:
-            return {"state": "skipped"}
-        return None
+        info = region.files.get(kind)
+        if info is None or info.entry is None:
+            return None
+        e = info.entry
+        return {"state": "ready" if e.encoding == "gzip" else "plain", "encoding": e.encoding, "size": e.storage_bytes,
+                "parts": len(e.parts)}
 
     @staticmethod
     def _apply_done(items: list[dict[str, Any]], devices: list[dict[str, Any]]) -> None:
@@ -1456,7 +1626,8 @@ class RegionManager:
         directory = await self._existing_dir_async(region_id)
         if any(r == region_id for r, _ in self._busy):
             raise RegionError("an upload or import of this region is running: cancel it first", 409)
-        self._gzip.cancel(region_id)  # a running compression of its files would only read deleted data
+        self._storer.cancel(region_id)  # a running compression of its files would only read deleted data
+        await asyncio.to_thread(self._plain.evict, region_id)
 
         def work() -> None:
             # only regular files are expected inside; links are unlinked, never followed
@@ -1479,24 +1650,18 @@ class RegionManager:
         self.invalidate()
 
     async def delete_file(self, region_id: str, kind: str) -> None:
+        """Delete one file of a region: the plain file, the stored object (all parts) and its descriptor entry."""
         directory = await self._existing_dir_async(region_id)
         if kind not in FILE_NAMES:
             raise RegionError("unknown file kind", 404)
         if (region_id, kind) in self._busy:
             raise RegionError("an upload or import of this file is running: cancel it first", 409)
-        if kind in GZ_KINDS:
-            self._gzip.cancel(region_id, kind)
-        try:
-            await asyncio.to_thread(os.unlink, directory / FILE_NAMES[kind])
-        except FileNotFoundError:
-            raise RegionError("file not found", 404) from None
-        finally:
-            if kind in GZ_KINDS:  # its gzip transfer copy goes with it (also when only that one was left)
-                try:
-                    await asyncio.to_thread(self._gzip.remove, region_id, kind)
-                except OSError:
-                    log.warning("Regions: cannot delete the compressed copy of %s/%s", region_id, kind, exc_info=True)
+        self._storer.cancel(region_id, kind)
+        removed = await asyncio.to_thread(store.delete_stored, directory, kind)
+        await asyncio.to_thread(self._plain.evict, region_id, FILE_NAMES[kind])
         self.invalidate()
+        if not removed:
+            raise RegionError("file not found", 404)
 
     async def discard_part(self, region_id: str, kind: str) -> int:
         """Delete the unfinished transfer files of one file kind (a partial import or an orphaned upload)."""
@@ -1549,6 +1714,7 @@ class RegionManager:
             await self._check_free(directory, declared or 0)
             size = await self._write_stream(tmp, kind, chunks, directory, declared or 0)
             final = directory / FILE_NAMES[kind]
+            await asyncio.to_thread(self.before_publish, directory, kind)
             await asyncio.to_thread(os.replace, tmp, final)
             await asyncio.to_thread(self._trust, region_id, FILE_NAMES[kind])
             log.info("Regions: stored %s/%s (%s)", region_id, FILE_NAMES[kind], human_bytes(size))
@@ -1561,6 +1727,20 @@ class RegionManager:
         self.invalidate()
         await self.rescan()  # starts the hash worker
         return size
+
+    def before_publish(self, directory: Path, kind: str) -> None:
+        """A new plain file is about to be renamed over the file of this kind (blocking): the in-place identity entry of
+        the old file (the same file name) is dropped first, so the new file is never judged by the old description. A
+        stored gzip object stays until the store worker has replaced it."""
+        name = FILE_NAMES[kind]
+        with store.STORE_LOCK:
+            desc = store.read_descriptor(directory)
+            old = desc.entries.get(name)
+            if old is not None and old.in_place and not desc.foreign:
+                entries = {k: v for k, v in desc.entries.items() if k != name}
+                store.write_descriptor(directory, entries)
+            store.forget_cache(directory, name)
+        self._plain.evict(directory.name, name)
 
     async def _check_free(self, directory: Path, need: int) -> None:
         try:
@@ -1774,15 +1954,11 @@ def _read_import_queue(root: Path) -> list[tuple[str, str, str, str]]:
     return out
 
 
-def _served_info(region: Region, name: str) -> FileInfo | None:
-    """The snapshot entry of a file name of ``/api/regions/files``: a plain file, or a valid gzip copy (``transfers``)."""
-    if name in TRANSFER_FILES:
-        return region.transfers.get(TRANSFER_FILES[name])
-    return region.files.get(KIND_OF_FILE.get(name, ""))
-
-
 def _unlink_quiet(path: Path) -> None:
     try:
         os.unlink(path)
     except OSError:
         pass
+
+
+from . import regions_store as store  # noqa: E402 - at the end: regions_store imports names from this module

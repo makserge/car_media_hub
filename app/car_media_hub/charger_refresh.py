@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
-from .resources_api import RESOURCES_DIR
+from .resources_api import RESOURCES_DIR, build_manifest
 
 log = logging.getLogger(__name__)
 
@@ -615,6 +615,7 @@ class ChargerRefresher:
         with open(tmp_db, "rb+") as f:
             os.fsync(f.fileno())
         os.replace(tmp_db, self.output)  # atomic: the manifest sees the old or the new file, never half of one
+        build_manifest(self.root, {})  # also refreshes the files.json descriptor of the folder (best effort)
 
     # ---- HTTP steps
     def _set_phase(self, st: _Stage) -> None:

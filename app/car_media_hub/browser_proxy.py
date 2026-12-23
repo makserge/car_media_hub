@@ -85,6 +85,7 @@ class FilteringProxy:
         self._conns: set[asyncio.Task] = set()
         self.port = 0
         self.blocked = 0
+        self.blocked_hosts: dict[str, str] = {}  # host -> why its last request was refused (the viewer is told)
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
@@ -120,6 +121,13 @@ class FilteringProxy:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _note_blocked(self, host: str | None, reason: str) -> None:
+        if not host:
+            return
+        if len(self.blocked_hosts) >= 200:  # the notes must not grow for ever
+            self.blocked_hosts.clear()
+        self.blocked_hosts[host.lower()] = reason
+
     @staticmethod
     async def _reply(writer: asyncio.StreamWriter, status: int, text: str) -> None:
         body = text.encode()
@@ -142,6 +150,7 @@ class FilteringProxy:
         first = lines[0].split(" ")
         pending = b""
         body_length = 0
+        host: str | None = None
         try:
             if len(first) == 3 and first[0].upper() == "CONNECT":
                 host, port = authority_split(first[1], 443)
@@ -153,9 +162,11 @@ class FilteringProxy:
             address = await resolve_public(host or "", port or 80, self._resolver)
         except BlockedURL as exc:
             self.blocked += 1
+            self._note_blocked(host, str(exc))
             log.info("browser proxy: blocked %s (%s)", lines[0][:200], exc)
             await self._reply(writer, 403, f"blocked: {exc}")
             return
+        self.blocked_hosts.pop((host or "").lower(), None)
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(address, port), CONNECT_TIMEOUT)
         except (OSError, asyncio.TimeoutError):

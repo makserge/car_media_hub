@@ -193,7 +193,7 @@ async def test_changed_file_is_not_served_and_etag_is_the_sha256(root, mgr, tmp_
         assert fresh.headers["ETag"] == f'"{hashlib.sha256(new).hexdigest()}"' != first.headers["ETag"]
         # same size and mtime but other content in the cache: never served (hash does not describe the file)
         cache = json.loads((root / "oberpfalz" / "files.json").read_text())
-        assert cache["files"]["map.pmtiles"]["size"] == len(new)
+        assert cache["files"]["map.pmtiles"]["bytes"] == len(new)
     finally:
         await client.close()
 

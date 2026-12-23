@@ -1,17 +1,17 @@
 """Regions on the sync API (port 8100, same bearer token): the catalogue and the region files.
 
 ``GET /api/regions/catalogue`` is JSON compatible with the car app's ``regions.json`` v2;
-``GET|HEAD /api/regions/files/<id>/<name>`` serves one of ``map.pmtiles``, ``routing.tar``, ``places.sqlite`` and the gzip
-transfer copies ``routing.tar.gz``, ``places.sqlite.gz`` (only while they are valid for the listed plain file)
-(strict whitelist, no links, only a hashed file that is unchanged since (else 503), a single byte range, ``ETag``/``Last-Modified``/``If-Range``, sent with sendfile).
+``GET|HEAD /api/regions/files/<id>/<name>`` serves one of ``map.pmtiles``, ``routing.tar``, ``places.sqlite`` and the stored gzip
+streams ``routing.tar.gz``, ``places.sqlite.gz`` (``map.pmtiles.gz``): the stored object, all its parts as ONE stream. A plain
+name of a file that is stored as gzip is unpacked on demand for older car apps (503 ``plain_preparing`` with ``Retry-After``
+until the copy is ready, 503 ``plain_unavailable`` when that is not possible). Strict whitelist, no links, only a hashed and
+verified file that is unchanged since (else 503), a single byte range, ``ETag``/``Last-Modified``/``If-Range``, sent with sendfile.
 Authentication and the error format come from the middlewares of :mod:`car_media_hub.sync`.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import os
 from email.utils import formatdate
 from typing import Any
 
@@ -19,7 +19,7 @@ from aiohttp import web
 
 from .build_info import build_info
 from .fileserve import SendfileResponse, Unsatisfiable, if_range_ok as _if_range_ok, parse_range  # noqa: F401 - re-exported
-from .regions import SERVED_FILES, RegionManager, open_region_file, valid_region_id
+from .regions import SERVED_FILES, RegionManager, ServeRefusal, valid_region_id
 from .regions_devices import ReportError
 from .resources_api import register_resource_routes
 from .streams import MAX_STREAMS_HEADER, busy_response
@@ -135,24 +135,25 @@ async def _file(request: web.Request) -> web.StreamResponse:
     if target is None:
         return _json(404, {"error": "not_found"})
     region_id, name = target
-    try:
-        handle = await asyncio.to_thread(open_region_file, manager.root, region_id, name)
-    except OSError:
-        return _json(404, {"error": "not_found"})
     max_streams = {MAX_STREAMS_HEADER: str(manager.streams.per_client)}
     try:
-        st = os.fstat(handle.fileno())
+        opened = await manager.open_file(region_id, name)
+    except OSError:
+        return _json(404, {"error": "not_found"})
+    except ServeRefusal as exc:
+        payload: dict[str, Any] = {"error": exc.error}
+        if exc.detail:
+            payload["detail"] = exc.detail
+        return _json(exc.status, payload, {"Retry-After": RETRY_AFTER} if exc.retry else None)
+    try:
         # a file that is still being written, or that changed since it was hashed, is not served: the car app would
         # download gigabytes and then fail its SHA-256 check
-        info = await manager.servable(region_id, name, st)
-        if info is None:
-            return _json(503, {"error": "file_changing"}, {"Retry-After": RETRY_AFTER})
-        size = st.st_size
-        etag = info.etag  # the strong ETag is the SHA-256 of the file (quoted hex)
-        last_modified = formatdate(int(st.st_mtime), usegmt=True)
+        size = opened.size
+        etag = opened.etag  # the strong ETag is the SHA-256 of what is served (quoted hex)
+        last_modified = formatdate(int(opened.mtime), usegmt=True)
         start, end, status = 0, size - 1, 200
         range_header = request.headers.get("Range")
-        if range_header and size > 0 and _if_range_ok(request.headers.get("If-Range"), etag, last_modified, st.st_mtime_ns):
+        if range_header and size > 0 and _if_range_ok(request.headers.get("If-Range"), etag, last_modified, opened.mtime_ns):
             try:
                 selected = parse_range(range_header, size)
             except Unsatisfiable:
@@ -174,7 +175,7 @@ async def _file(request: web.Request) -> web.StreamResponse:
             if stream is None:
                 return busy_response(max_streams)
         try:
-            resp = SendfileResponse(handle, start, length, status=status, headers=headers, stream=stream,
+            resp = SendfileResponse(opened.handle, start, length, status=status, headers=headers, stream=stream,
                                     timeout=WRITE_TIMEOUT, what=f"{region_id}/{name}")
             await resp.send(request)
             return resp
@@ -182,4 +183,4 @@ async def _file(request: web.Request) -> web.StreamResponse:
             if stream is not None:
                 manager.end_download(stream)
     finally:
-        handle.close()
+        opened.close()

@@ -288,28 +288,6 @@ def _normalise_names(root: Path) -> list[list[str]]:
     return [[orig, final_path(orig)] for orig in sorted(renames)]
 
 
-def repair_names(root: Path) -> tuple[list[str], list[list[str]]]:
-    """Apply the 0.2 name hygiene (hidden entries, listable names) to a release cleaned by 0.1.
-
-    Returns ``(removed_hidden, renamed)`` like the matching :class:`CleanReport` fields. Wrapper
-    folders are left alone, so a relpath only changes through ``renamed`` (see :func:`map_renamed`).
-    """
-    return _remove_hidden(root), _normalise_names(root)
-
-
-def map_renamed(rel: str, renamed: list[list[str]]) -> str:
-    """The final relpath of ``rel`` after the ``[old, new]`` pairs of ``renamed`` were applied."""
-    mapping = {old: new for old, new in renamed}
-    if rel in mapping:
-        return mapping[rel]
-    parts = rel.split("/")
-    for cut in range(len(parts) - 1, 0, -1):
-        head = "/".join(parts[:cut])
-        if head in mapping:
-            return "/".join([mapping[head], *parts[cut:]])
-    return rel
-
-
 def clean_release(root: Path, cfg: Config, is_known_track: Callable[[str], bool]) -> CleanReport:
     """Clean the extracted release in ``root`` in place and return a report."""
     report = CleanReport()

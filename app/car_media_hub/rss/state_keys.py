@@ -1,5 +1,4 @@
-"""State keys of the RSS source: a file URL or a feed item is remembered under a key derived from its
-SHA-256, so the state never stores the raw URL or item id."""
+"""The state keys under which the RSS source remembers what it handled: one per file URL and one per feed item."""
 from __future__ import annotations
 
 import hashlib

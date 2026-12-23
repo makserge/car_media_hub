@@ -1,0 +1,71 @@
+# Car Media and Trips - vehicle dashboard (add-on 0.0.11).
+# Paste into: Settings > Dashboards > (your dashboard) > Edit > raw configuration editor,
+# or add it as a new dashboard (Settings > Dashboards > Add dashboard) and paste it into the raw editor.
+# history-graph cards use the live sensors sensor.car_media_hub_vehicle_*.
+# statistics-graph cards use the imported statistics car_media_hub:vehicle_* and need the add-on option
+# "vehicle_statistics_import" (otherwise only the sensors' own long-term statistics exist: replace the
+# statistic ids below with the sensor entity ids).
+title: Car
+views:
+  - title: Vehicle
+    path: vehicle
+    cards:
+      - type: history-graph
+        title: SoC and range (live)
+        hours_to_show: 48
+        entities:
+          - sensor.car_media_hub_vehicle_soc
+          - sensor.car_media_hub_vehicle_range
+      - type: history-graph
+        title: Speed and battery power (live)
+        hours_to_show: 12
+        entities:
+          - sensor.car_media_hub_vehicle_speed
+          - sensor.car_media_hub_vehicle_hv_power
+      - type: statistics-graph
+        title: SoC (hourly, incl. back-filled)
+        chart_type: line
+        period: hour
+        days_to_show: 14
+        stat_types: [mean, min, max]
+        entities:
+          - car_media_hub:vehicle_soc
+      - type: statistics-graph
+        title: Battery power
+        period: hour
+        days_to_show: 14
+        stat_types: [mean, min, max]
+        entities:
+          - car_media_hub:vehicle_hv_power
+      - type: statistics-graph
+        title: 12 V battery
+        period: hour
+        days_to_show: 30
+        stat_types: [mean, min]
+        entities:
+          - car_media_hub:vehicle_v12
+      - type: statistics-graph
+        title: Temperatures
+        period: hour
+        days_to_show: 14
+        stat_types: [mean, min, max]
+        entities:
+          - car_media_hub:vehicle_hv_temp_max
+          - car_media_hub:vehicle_outside_temp
+      - type: statistics-graph
+        title: Cell voltage spread
+        period: day
+        days_to_show: 90
+        stat_types: [mean, max]
+        entities:
+          - car_media_hub:vehicle_cell_v_delta
+      - type: gauge
+        entity: sensor.car_media_hub_vehicle_soc
+        min: 0
+        max: 100
+      - type: statistic
+        entity: car_media_hub:vehicle_odometer
+        period:
+          calendar:
+            period: month
+        stat_type: change

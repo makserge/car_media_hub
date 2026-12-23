@@ -34,6 +34,7 @@ from .probe import register_probe_routes
 from .streams import MAX_STREAMS_HEADER, STREAMS, StreamBudget, busy_response
 from .ev_settings import is_ev_settings_path, register_ev_settings_routes
 from .trips import MAX_BODY_BYTES, TripPublisher, is_trips_path, register_trip_routes
+from .vehicle_export import VehicleService, is_vehicle_path, register_vehicle_routes
 
 log = logging.getLogger(__name__)
 
@@ -776,7 +777,7 @@ async def _auth_middleware(request: web.Request, handler: Callable[..., Any]) ->
     """
     if not _token_matches(request.headers.get("Authorization"), request.app[_TOKEN]):
         return _json(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="car_media_hub"'})
-    if request.method not in ("GET", "HEAD") and not is_report_request(request) and not (_TRIPS_ON in request.app and (is_trips_path(request.rel_url.path) or is_ev_settings_path(request.rel_url.path))):
+    if request.method not in ("GET", "HEAD") and not is_report_request(request) and not (_TRIPS_ON in request.app and (is_trips_path(request.rel_url.path) or is_ev_settings_path(request.rel_url.path) or is_vehicle_path(request.rel_url.path))):
         return _json(405, {"error": "method_not_allowed"}, {"Allow": "GET, HEAD"})
     return await handler(request)
 
@@ -921,7 +922,7 @@ async def _get_file(request: web.Request) -> web.StreamResponse:
 
 def create_sync_app(
     index: LibraryIndex, token: str, trips: Database | None = None, publisher: TripPublisher | None = None,
-    regions: Any = None, dscp: bool = True,
+    regions: Any = None, dscp: bool = True, vehicle: VehicleService | None = None,
 ) -> web.Application:
     """The sync API as its own application: only the auth and error middlewares of this module.
 
@@ -943,6 +944,8 @@ def create_sync_app(
         app[_TRIPS_ON] = True
         register_trip_routes(app, trips, publisher)
         register_ev_settings_routes(app)
+        if vehicle is not None:
+            register_vehicle_routes(app, vehicle)
     if regions is not None:
         register_region_routes(app, regions)
     return app
@@ -962,7 +965,10 @@ class SyncServer:
         publisher: TripPublisher | None = None,
         regions: Any = None,
         dscp: bool = True,
+        vehicle: VehicleService | None = None,
     ) -> None:
+        self.vehicle = vehicle
+        self.publisher = publisher
         self._dscp = dscp
         self._regions = regions
         self._trips = trips
@@ -984,7 +990,7 @@ class SyncServer:
         runner: web.AppRunner | None = None
         try:
             runner = web.AppRunner(
-                create_sync_app(self._index, self._token, self._trips, self._publisher, self._regions, self._dscp), access_log=None, shutdown_timeout=5.0)
+                create_sync_app(self._index, self._token, self._trips, self._publisher, self._regions, self._dscp, self.vehicle), access_log=None, shutdown_timeout=5.0)
             await runner.setup()
             await web.TCPSite(runner, host, port).start()
             bound = runner.addresses[0][1] if runner.addresses else port
@@ -1107,11 +1113,15 @@ async def start_sync_server(
             log.warning("Sync API not started: %s", reason)
             return SyncServer(enabled=True, reason=reason)
         publisher = TripPublisher(trips, ha) if trips is not None and ha is not None else None
+        vehicle = (VehicleService(trips, ha, enabled=cfg.vehicle_export_enabled, raw_days=cfg.vehicle_raw_days,
+                                  stats_import=cfg.vehicle_statistics_import) if trips is not None else None)
         server = SyncServer(LibraryIndex(cfg.library_dir, state), token, trips=trips, publisher=publisher, regions=regions,
-                            dscp=cfg.sync_dscp)
+                            dscp=cfg.sync_dscp, vehicle=vehicle)
         await server.start(host, port)
         if publisher is not None and server.status()["listening"]:
             publisher.publish_soon()  # Home Assistant forgets REST states when it restarts
+        if vehicle is not None and server.status()["listening"]:
+            vehicle.publish_soon(after_batch=False)
         return server
     except Exception as exc:  # pragma: no cover - defensive: the add-on must start regardless
         log.exception("Sync API not started")

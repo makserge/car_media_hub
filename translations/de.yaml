@@ -92,12 +92,30 @@ configuration:
   region_import_max_hours:
     name: Zeitlimit eines Regionsimports (Stunden)
     description: Ein Import von einer URL wird nach so vielen Stunden gestoppt (der Teil-Download bleibt erhalten und wird fortgesetzt). 0 bedeutet kein Limit. Standard 6.
-  region_transfer_gzip:
-    name: Komprimierte Regions-Downloads
-    description: Hält von jeder routing.tar und places.sqlite eine gzip-Kopie bereit (routing.tar.gz, places.sqlite.gz neben der Datei, im Hintergrund erstellt, nachdem die Datei gehasht ist) und bietet sie im Katalog an, damit eine aktuelle Auto-App deutlich weniger Bytes lädt und die Datei selbst entpackt. Die installierte Datei bleibt dieselbe. Braucht etwa 30-50 % dieser Dateien zusätzlich an Speicher. Ältere Auto-Apps laden weiter die unkomprimierte Datei. Aus löscht die Kopien. Standard an.
+  region_store_compressed:
+    name: Regionen komprimiert speichern
+    description: Speichert routing.tar und places.sqlite im Share nur als gzip (routing.tar.gz, places.sqlite.gz im Regionsordner, beschrieben durch files.json; in 2-GiB-Teile geteilt, wenn eine gespeicherte Datei 4 GiB überschreiten würde, damit der Ordner auch auf einen FAT32-USB-Stick passt). Karten bleiben unverändert (ihre Kacheln sind schon komprimiert). Eine Datei, die gzip nicht unter 95 % verkleinert, bleibt unverändert. Die Auto-App lädt den gzip-Strom und entpackt ihn selbst. Unkomprimierte Dateien gibt es nur kurz beim Hochladen, Importieren oder Umwandeln. Eine vorhandene unkomprimierte Datei wird beim Start einmal umgewandelt. Aus bedeutet, Dateien werden beschrieben, aber nicht komprimiert. Standard an.
+  region_plain_on_demand:
+    name: Unkomprimierte Dateien für ältere Auto-Apps
+    description: Eine ältere Auto-App fragt nach der unkomprimierten routing.tar oder places.sqlite. An bedeutet, das Add-on entpackt die gespeicherte Datei einmal in eine temporäre Kopie (außerhalb des Regionsordners) und liefert sie aus; die App wartet (sie wird aufgefordert, es erneut zu versuchen). Aus bedeutet, eine solche App bekommt einen klaren Fehler mit der Bitte um ein Update. Standard an.
+  region_plain_ttl_min:
+    name: Lebensdauer der unkomprimierten Kopie (Minuten)
+    description: Eine für eine ältere Auto-App erzeugte unkomprimierte Kopie wird so viele Minuten nach der letzten Anfrage gelöscht, außerdem beim Ersetzen oder Löschen der Datei und bei jedem Start des Add-ons. Standard 60.
+  region_plain_cache_gb:
+    name: Größe des Kopie-Speichers (GB)
+    description: Obergrenze aller temporären unkomprimierten Kopien zusammen; die ältesten werden zuerst gelöscht. Eine größere Datei wird nicht entpackt. Standard 12.
   charger_refresh_days:
     name: Aktualisierung der Ladesäulen-Datenbank (Tage)
     description: Das Add-on lädt das Ladesäulenregister der Bundesnetzagentur selbst herunter und baut so oft die Ladesäulen-Datenbank für die Auto-App (1-365 Tage; die Auto-App holt sie dann wöchentlich ab). 0 schaltet die automatische Aktualisierung aus (die Schaltfläche auf der Seite Regions funktioniert weiter). Braucht Internetzugang. Standard 7.
+  vehicle_export_enabled:
+    name: Fahrzeugwerte der Auto-App annehmen
+    description: Speichert die Fahrzeugsignale (Ladestand, Leistung, 12 V, Temperaturen ...), die die Auto-App an POST /api/vehicle/samples sendet (braucht sync_enabled), veröffentlicht sie als sensor.car_media_hub_vehicle_* und zeigt sie auf der Seite Vehicle. Standard an.
+  vehicle_raw_days:
+    name: Rohe Fahrzeugwerte aufbewahren (Tage)
+    description: Rohwerte, die älter sind, werden täglich gelöscht; stündliche Minimum-, Mittel- und Maximumwerte bleiben unbegrenzt. 7-3650, Standard 90.
+  vehicle_statistics_import:
+    name: Fahrzeugverlauf in die Home-Assistant-Statistik importieren
+    description: Importiert stündlich den gespeicherten Verlauf mit den ursprünglichen Zeitstempeln als Langzeitstatistik (IDs car_media_hub:vehicle_*), damit Statistik-Diagramme auch nachgetragene Werte zeigen. Braucht eine Home-Assistant-Version, die recorder/import_statistics von Add-ons annimmt; wird es abgelehnt, steht das im Log und das Add-on versucht es bis zum nächsten Start nicht mehr. Standard aus.
   charger_source_url:
     name: Adresse der Ladesäulenregister-CSV (optional)
     description: Direkte http(s)-Adresse der Ladesaeulenregister-CSV. Leer lassen, damit die neueste CSV automatisch auf der Seite der Bundesnetzagentur gesucht wird. Nur setzen, wenn die automatische Suche meldet, dass sich die Seite geändert hat.

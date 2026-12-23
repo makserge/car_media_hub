@@ -149,6 +149,22 @@ def validate_trip(raw: Any) -> tuple[dict[str, Any], float, float]:
     source = raw.get("source")
     trip["source"] = SOURCE_DEFAULT if source is None else _text(source, "source", False)
     trip["vehicle"] = _text(raw.get("vehicle"), "vehicle", True)
+    flag = raw.get("end_estimated")
+    if flag is None:
+        trip["end_estimated"] = None
+    elif isinstance(flag, bool):
+        trip["end_estimated"] = 1 if flag else 0
+    else:
+        raise Invalid("end_estimated must be true or false")
+    age = raw.get("end_age_s")
+    if age is None:
+        trip["end_age_s"] = None
+    else:
+        if isinstance(age, float) and age.is_integer():
+            age = int(age)
+        if isinstance(age, bool) or not isinstance(age, int) or not 0 <= age <= MAX_DURATION_S:
+            raise Invalid(f"end_age_s must be a whole number of seconds (0..{MAX_DURATION_S})")
+        trip["end_age_s"] = age
     return trip, started, ended
 
 
@@ -230,22 +246,23 @@ class TripPublisher:
               "device_class": "distance", "icon": "mdi:map-marker-distance"}),
             (ENTITY_PREFIX + "last_trip_consumption", unknown if consumption is None else consumption,
              {"friendly_name": "Car Media and Trips last trip consumption", "unit_of_measurement": "kWh/100km",
-              "icon": "mdi:ev-station"}),
+              "state_class": "measurement", "icon": "mdi:ev-station"}),
             (ENTITY_PREFIX + "last_trip_end", unknown if ended is None else ended,
              {"friendly_name": "Car Media and Trips last trip end", "device_class": "timestamp",
               "icon": "mdi:flag-checkered"}),
             (ENTITY_PREFIX + "total_distance", total["km"],
              {"friendly_name": "Car Media and Trips total distance", "unit_of_measurement": "km",
-              "device_class": "distance", "state_class": "total", "trips": total["trips"],
+              "device_class": "distance", "state_class": "measurement", "trips": total["trips"],
               "icon": "mdi:road-variant"}),
             (ENTITY_PREFIX + "month_energy", month["kwh"],
              {"friendly_name": "Car Media and Trips month energy", "unit_of_measurement": "kWh",
               "device_class": "energy", "state_class": "total", "trips": month["trips"],
+              "last_reset": datetime.fromtimestamp(month_start(now), timezone.utc).isoformat(),
               "icon": "mdi:lightning-bolt"}),
             (ENTITY_PREFIX + "average_consumption",
              unknown if total["avg_kwh_per_100km"] is None else total["avg_kwh_per_100km"],
              {"friendly_name": "Car Media and Trips average consumption", "unit_of_measurement": "kWh/100km",
-              "icon": "mdi:gauge"}),
+              "state_class": "measurement", "icon": "mdi:gauge"}),
         ]
 
     async def publish(self) -> None:

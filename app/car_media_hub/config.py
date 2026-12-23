@@ -56,8 +56,14 @@ class Config:
     region_storage_dir: Path = Path("/share/car_media_hub/regions")  # offline map regions served to the car app
     region_max_file_mb: int = 8192  # largest single region file (upload or import from URL)
     region_import_max_hours: float = 6.0  # overall time limit of one import from a URL (0 = no limit)
-    region_transfer_gzip: bool = True  # keep gzip copies of routing/places for a compressed download by the car app
+    region_store_compressed: bool = True  # store routing/places as gzip only (the car app downloads the gzip stream)
+    region_plain_on_demand: bool = True  # unpack a gzip stored file for an older car app that asks for the plain file
+    region_plain_ttl_min: int = 60  # such a plain copy is deleted this many minutes after its last request
+    region_plain_cache_gb: int = 12  # upper limit of all plain copies together
     charger_refresh_days: int = 7  # the add-on rebuilds the charger database this often (0 = never, only the button)
+    vehicle_export_enabled: bool = True  # accept POST /api/vehicle/samples from the car app (needs sync_enabled)
+    vehicle_raw_days: int = 90  # raw vehicle samples are kept this long (hourly aggregates stay)
+    vehicle_statistics_import: bool = False  # import hourly statistics into Home Assistant (recorder/import_statistics)
     charger_source_url: str = ""  # direct address of the register CSV; "" = find it on the Bundesnetzagentur page
 
     @property
@@ -382,8 +388,14 @@ def load_config(path: Path = Path("/data/options.json"), data_dir: Path | None =
         region_storage_dir=_path(raw, "region_storage_dir", "/share/car_media_hub/regions"),
         region_max_file_mb=_int(raw, "region_max_file_mb", 8192, 1, 200_000),
         region_import_max_hours=_number(raw, "region_import_max_hours", 6.0, 0, 720),
-        region_transfer_gzip=_bool(raw, "region_transfer_gzip", True),
+        region_store_compressed=_bool(raw, "region_store_compressed", True),
+        region_plain_on_demand=_bool(raw, "region_plain_on_demand", True),
+        region_plain_ttl_min=_int(raw, "region_plain_ttl_min", 60, 1, 10080),
+        region_plain_cache_gb=_int(raw, "region_plain_cache_gb", 12, 1, 10000),
         charger_refresh_days=_int(raw, "charger_refresh_days", 7, 0, 365),
+        vehicle_export_enabled=_bool(raw, "vehicle_export_enabled", True),
+        vehicle_raw_days=_int(raw, "vehicle_raw_days", 90, 7, 3650),
+        vehicle_statistics_import=_bool(raw, "vehicle_statistics_import", False),
         charger_source_url=_http_url(raw, "charger_source_url"),
     )
     if data_dir is not None:

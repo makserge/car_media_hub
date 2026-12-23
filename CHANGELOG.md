@@ -1,5 +1,162 @@
 # Changelog
 
+## 0.0.13
+
+- **Trip tracks are never erased by a re-send (2026-12-17).** `POST /api/trips` replaced every field of a known trip, so sending a
+  trip again without `shape` deleted its stored track (the map then showed only the dashed start-to-end line). A re-send without
+  `shape` (or with an empty one) now keeps the stored track; a re-send with `shape` still replaces it. This lets the car app send the
+  track of trips it had uploaded while "Include the driven route" was off, once the user switches it on.
+- Trip page: the "no track" note names the current app setting ("Include the driven route").
+
+## 0.0.12
+
+- **Ingress pages recover from "401 / Reload" by themselves (2026-12-16).** The shared page script (`session_guard.py`, in every
+  page) now treats a 401 (or an HTML 403) of a `fetch` / XHR as a lost ingress session: small "Reconnecting..." banner, probe of the
+  new tiny route `GET /ping` (also HEAD), back-off 1, 2, 4, 8, 16 s, then a cache-busting reload of the frame (from the third try the
+  whole Home Assistant page is reloaded, which renews the session); after 5 tries the banner offers a manual Reload. The same probe runs on
+  visibilitychange / focus / online / pageshow and always after more than 3 minutes hidden; timers of the page stand still while it is
+  hidden. The tries are counted in `sessionStorage` (no reload loop).
+- **Links and downloads inside the Companion app:** the Companion app opens `target=_blank` links in the external browser, which has no
+  ingress cookie (401). Feed items (`api/feed/go`) are now resolved by a `fetch` of the page (`?json=1`) and only the final external
+  address is opened; any other same-origin `target=_blank` / `window.open` opens as an in-page sub-view with a tab bar and Back button.
+  `a[download]` links (trips CSV) are downloaded with fetch -> Blob -> temporary link, with Show / Open of the data in the page as a fallback.
+- Errors of `/api/...`, `*.json` and `ping` routes are JSON (`{"ok": false, "error": ...}`), the ingress IP check answers JSON 403.
+  The add-on never answers 401 on the ingress port (only the sync API on 8100 does, with its bearer token).
+
+## 0.0.11
+
+- **Vehicle values export, add-on side (2026-12-16).** New `POST /api/vehicle/samples` (same port and bearer token as the trips
+  API): the car app sends batches `{v, vehicle, batch, rows:[{t, soc, hv_kw, ...}]}`; at most 5000 rows and 5 MB per request (413 beyond
+  that, gzip accepted), per-row validation with reasons, idempotent by (vehicle, time, key), SQLite storage (`vehicle_samples`,
+  `vehicle_hourly`), retention option `vehicle_raw_days` (default 90, hourly aggregates are kept). `GET /api/vehicle/samples` for debugging.
+  Live sensors `sensor.car_media_hub_vehicle_*` with `device_class` / `state_class: measurement` (`total_increasing` for odometer and
+  energy), republished every 10 minutes and on `homeassistant_started`, `unavailable` after 15 minutes without a sample. Optional hourly
+  import of statistics with the original time stamps (`vehicle_statistics_import`, default off, `recorder/import_statistics`, modern and
+  legacy metadata formats, switches itself off after repeated failures). New **Vehicle** page with SVG history charts, dashboard
+  `docs/lovelace-vehicle.yaml` (copied to `/share/car_media_hub/`). Not verified against a real Home Assistant yet.
+- **Trip sensors:** `month_energy` now has `last_reset` (start of the month) with `state_class: total`, `total_distance` is
+  `measurement` (it can fall when a trip is deleted), `last_trip_consumption` and `average_consumption` got `state_class: measurement`.
+- **Sensors survive a Home Assistant restart:** trip and vehicle sensors are published again every 10 minutes and on the
+  `homeassistant_started` event (no add-on restart needed any more).
+- **Trips accept `end_estimated` (and `end_age_s`)** and store them (new nullable columns, added automatically).
+- New docs: `docs/TRIPS_API.md` (was referenced but missing), `docs/VEHICLE_API.md`, `docs/lovelace-vehicle.yaml`.
+
+## 0.0.10
+
+- **Feed items opened in your own browser no longer walk the advertising chain (2026-11-30).** With `browser_enabled` off (the default, and the
+  state on the owner's box, which also has no Chromium) the 0.0.9 link resolver was never used: the item title was a plain link to the raw feed
+  address, so the person's browser followed trackers and ad pages itself. Now the title opens `api/feed/go`, the add-on follows the link
+  itself (trackers, ad redirectors, consent walls, refresh and script hops) and answers with a redirect to the real page; when only an
+  advertising page can be found it says so and offers the original link as an explicit choice. Only links of current feed items are resolved.
+- **Resolver: one cookie jar per resolution.** Every hop used a fresh session without cookies, so a consent or "set a cookie and come back" wall
+  that returns to the same address looked like a redirect loop (and sites that need the cookie kept sending the interstitial). Cookies are now kept
+  across the hops of one link (and dropped for the next), loop detection is by address plus cookie state, and the requests carry browser-like
+  headers (Accept, Accept-Language, Sec-Fetch-*, Upgrade-Insecure-Requests, and the Referer of the page that made a refresh / script hop).
+- **Embedded browser (Chromium path):** the same address may load up to 4 times after a click (was 2) before it is called a loop, because a
+  consent wall legitimately comes back to the page it guards.
+
+## 0.0.9
+
+- **Feed links through trackers and advertising pages (2026-11-26).** A clicked feed item no longer stops at "too many redirects" or
+  ends on an advertising page.
+  - New module `link_resolver.py` (plain HTTP, no Chromium, so it also works on images without Chromium and is unit tested): before the
+    embedded browser loads a feed link, the add-on follows it itself through the network guard (every host resolved and checked, the
+    connection goes to the checked address, every hop checked again). It follows HTTP redirects, `<meta refresh>` and short script
+    redirect pages up to 15 hops with loop detection, takes the target written inside a redirector address (`url=`, `u=`, `adurl=`,
+    `redirect=`, `continue=` of consent walls, Bing's `a1` form) without calling the tracker, prefers the page's own canonical / `og:url`
+    over a redirector, and falls back to the item's own link when a chain ends on an advertising page.
+  - The browser's own limit of redirects after a click is 12 (was 3) and a page address that comes back more than twice is stopped as a loop.
+  - While a feed item is being opened, a tracker / advertising / consent address on the way is replaced by its target or by the intended
+    page, and an advertising page that still appears is replaced by the intended address (twice at most).
+  - When that does not help, the error panel names the real reason (advertising page, loop, more than N redirects) and its "open in your own
+    browser" button opens the resolved real page.
+
+## 0.0.8
+
+- The unified compressed region store described below (region_store_compressed) ships in this version; the entries below were written during 0.0.7 work.
+
+## 0.0.7
+
+- **Unified region folder and compressed-only storage (2026-11-25).** The per-region folder on the share is now the one layout shared with
+  the USB stick of the car app (`carnav-update/<regionId>/...`): copy the folders between `/share/car_media_hub/regions` and the stick
+  with Explorer or `cp -r`. New portable descriptor `files.json` (layout 1: plain size and SHA-256 per file and a `storage` object with
+  the stored encoding, size, SHA-256 and the list of parts); it replaces the old add-on hash cache of the same name and `transfer.json`.
+  - HA stores `routing.tar` and `places.sqlite` only as gzip (`routing.tar.gz`, `places.sqlite.gz`; maps and files gzip does not
+    shrink below 95 % stay as they are). A stored object of at most 4 GiB - 1 is one file, a bigger one is split into 2 GiB parts
+    `<name>.001`, `.002` ..., so the same folder fits a FAT32 stick (`cat parts | gunzip` recovers it). New module
+    `regions_store.py` (replaces `regions_gzip.py`): descriptor read/write/validation, part writer, verification, `StoreWorker`,
+    `PlainCache`.
+  - Verification: a copied-in folder is listed only with all parts present, then verified in the background (part sizes and SHA-256, whole
+    stream, unpacked size and SHA-256 with a decompression cap); a failing file is "damaged" (problem text), not offered, not served,
+    nothing deleted. The result is cached in `.store-cache.json` (size, mtime, inode, ctime per part, so a copy never inherits it).
+  - Ingest: uploads and imports still write a plain temporary file; the store worker then streams gzip into temporary parts, verifies them
+    against the plain SHA-256, writes `files.json` and only then deletes the plain file (a crash leaves the plain file; a plain file that
+    equals a verified stored copy is deleted at the next scan).
+  - One-time conversion of the plain files that exist on HA today runs by itself at the first start (old hash cache = hashes, an existing
+    sidecar + `transfer.json` is reused after a check, nothing is compressed twice, `transfer.json` is removed). No other legacy code.
+  - Serving: the stored gzip name (`routing.tar.gz`, all parts as one stream, Range/If-Range/ETag as before) is the catalogue's
+    `transfer.url`; `map.pmtiles` in parts is served as one plain file; part names and `files.json` are `404`. An older app that asks for the
+    plain name of a gzip file gets it on demand from a temporary plain copy (`503 plain_preparing` + `Retry-After: 30` until ready, or
+    `503 plain_unavailable` without `Retry-After`). The catalogue is unchanged (plain `url`/`bytes`/`sha256`, optional `transfer`).
+  - Options: `region_transfer_gzip` is renamed `region_store_compressed` (default on; off = files only get a description). New
+    `region_plain_on_demand` (true), `region_plain_ttl_min` (60), `region_plain_cache_gb` (12). The plain cache lives in
+    `/share/car_media_hub/plain-cache/` and is cleared at every start.
+  - `.resources/chargers/files.json` (layout 1, identity entries) is kept up to date. The Regions page shows the stored form, parts,
+    checking progress and the plain copy. `SendfileResponse` serves several parts as one stream (`fileserve.PartsFile`).
+  - Not supported: running a version before 0.0.7 on converted folders. Tests: `test_regions_store.py` (replaces `test_regions_gzip.py`).
+
+- **Embedded browser: a click on a feed item no longer ends in an empty viewer (2026-11-25).**
+  - Cause 1 (an image with Chromium): the viewer of a clicked feed item loads the item's page and asks Chromium for the picture
+    (`Page.startScreencast`) at the same moment. While the page is being committed Chromium answers "Not attached to an active
+    page"; that refusal was logged at debug level and never asked again, so no frame and no still picture ever reached the viewer
+    (white area) until the viewer page was opened a second time. The viewer's first `resize` could fail the same way and left the
+    screencast stopped. Now the start is asked again (12 tries, 0.25 s apart), once more when the page is committed, and a resize
+    never leaves "casting" set without a screencast. Reproduced and checked with a real Chrome 158 (headless) on a PC: 0 frames
+    before, frames and the still picture after.
+  - Cause 2 (an image without Chromium, such as the offline test build of `docs/HOWTO-UPDATE-HA.md` section 6): the browser cannot
+    run there at all, and the viewer said so only in a thin bar under an empty white area. The Media page now knows it
+    (`/api/feed` has `browser_problem`; `browser` is false while it holds): it shows the reason above the feed and the item
+    titles open in your own browser again, as with the option off. The add-on logs it at its start. The same happens after a start
+    that found the Chromium sandbox missing (without `browser_allow_unsandboxed`) or the Chromium too old.
+  - What cannot be shown is said in the middle of the viewer, in place of the picture, with **Open the page in your own browser**
+    and **Back to Media**: the browser could not start (with the reason; **Try again** when it may pass), the address was refused
+    (private, local or Home Assistant address, too many redirects: the address and the reason are named), the page did not answer,
+    it is a file and not a page, the browser gives no picture for 6 s (a screenshot is tried first), or the viewer's WebSocket
+    closes at once. Any exception at the start reaches the viewer (before, an unexpected one closed the socket without a word and
+    the page showed "Loading" for ever). A refusal by the filtering proxy is named instead of `net::ERR_TUNNEL_CONNECTION_FAILED`.
+  - Small notes (a blocked frame, a refused redirect) stay in the bar under the picture until they are clicked, a new page is asked
+    for, or 20 s passed; before, the next state message (title, address, download progress) wiped them at once.
+  - The viewer also draws without `createImageBitmap` and says when no picture can be decoded.
+  - A feed item that was refused or did not load is asked for and explained again when the viewer page is reloaded (F5, Back /
+    Forward to the same viewer address); it showed a white area without a word then. A page that did open is still kept on a
+    reconnect.
+  - The viewer's messages are sent from the moment it connects, not after the screencast start came back, and a Chromium that
+    does not answer at all is asked once (one 20 s timeout), not twelve times.
+  - Chromium that exits at its start because files in `/data/browser-profile` belong to another user says so, with what to do
+    (delete the folder), instead of a bare exit code. Nothing is chowned or deleted by the add-on.
+  - The Media page reads the feed again when the Back button shows it from the browser's page cache, so a reason the browser
+    found at its start (no sandbox, too old) is on the page without **Refresh**.
+  - Tests: `test_browser_blank_viewer.py`.
+- **Everything that migrated from the old version is removed (2026-11-25).**
+  - Option `rss_import_state` (the one-time import of the old add-on's `downloaded.json`) with its code (`rss/state_import.py`,
+    `import_legacy_state`, `arm_empty_guard`), its translations and its documentation. The state keys of handled feed items only
+    moved to `rss/state_keys.py` and are unchanged: what is marked as handled stays handled. Tracks that an earlier import stored
+    stay known, and deleting their folder in the Library still forgets them (the deletion now forgets every track that belongs to
+    no release).
+  - **Nothing to do after the update.** Home Assistant keeps a stored `rss_import_state` until the Configuration tab is saved the
+    next time; the Supervisor ignores an option that is not in the schema (it logs "Option 'rss_import_state' does not exist in the schema"), and the add-on reads only the
+    options it knows.
+  - The upgrade of releases left pending by 0.1 (`_upgrade_legacy_pending`, `repair_names`), the hand-over of root-owned profile
+    files of old browser builds to the browser user (`_fix_owner_tree`), and the warning for the `parser` / `parsers_dir` keys in
+    `sources.json` (the keys are simply ignored now).
+  - Documentation: the chapter "Migrating from rss_downloader" with its option mapping, the notes about the old staging default and
+    every other remark about the old add-on in `DOCS.md` and `README.md`. This changelog keeps its history.
+  - Not migration and kept: the builder's file names (`<id>.pmtiles`, `<id>-tiles.tar`, `<id>-places.sqlite`) are still adopted when
+    a pack folder is copied (the helper is now called `_adopt_builder_names`), and everything that keeps older car apps working.
+  - When the add-on folder is updated by copying files over it, the old `app/car_media_hub/rss/state_import.py` stays behind; it is
+    not used any more and can be deleted.
+  - Tests: `test_no_migration.py`.
+
 ## 0.0.6
 
 - **Compressed region downloads (2026-11-24).** New option `region_transfer_gzip` (default on): a background thread (new

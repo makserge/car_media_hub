@@ -1,6 +1,6 @@
 """Small data files the car app refreshes by itself (the charger databases), on the sync API (same bearer token).
 
-``GET /api/resources/manifest`` lists ``<region_storage_dir>/.resources/chargers/*.sqlite`` with size and SHA-256;
+``GET /api/resources/manifest`` lists ``<region_storage_dir>/.resources/chargers/*.sqlite`` with size and SHA-256 (and keeps a layout-1 ``files.json`` descriptor of them next to the files, see regions_store.py);
 ``GET /api/resources/files/chargers/<name>`` serves one of them (sendfile, single byte range, strong ``ETag`` = SHA-256; the hash comes from a cache keyed by size, mtime, inode and ctime of the open file, never from a re-read per request). Strict name
 whitelist, no links, no sub folders. The add-on builds ``chargers-de.sqlite`` there itself (``charger_refresh.py``); files put there by hand (for example built with ``tools/build_charger_db.py``) are served too;
 without the folder the manifest is empty and the app simply keeps what it has.
@@ -93,7 +93,23 @@ def build_manifest(root: Path, cache: dict) -> dict[str, Any]:
                     continue
                 cache[key] = cached
             resources.append({"kind": kind, "name": name, "size": st.st_size, "sha256": cached[1]})
+        write_descriptor(folder, [r for r in resources if r["kind"] == kind])
     return {"version": 1, "resources": resources}
+
+
+def write_descriptor(folder: Path, resources: list[dict[str, Any]]) -> None:
+    """Keep ``<folder>/files.json`` (layout 1, kind ``chargers``, identity entries) in step with the files, so a copy of
+    ``.resources`` on a USB stick can be verified by the car app. Written only when it changes; never raises."""
+    from .regions_store import Entry, Part, read_descriptor, write_descriptor as write
+
+    try:
+        entries = {r["name"]: Entry(r["name"], "chargers", r["size"], r["sha256"], "identity", r["size"], r["sha256"],
+                                    (Part(r["name"], r["size"], r["sha256"]),)) for r in resources}
+        current = read_descriptor(folder, charger=True)
+        if current.entries != entries or (entries and not current.present) or current.legacy:
+            write(folder, entries)
+    except OSError:
+        pass
 
 
 def _json(status: int, payload: Any, headers: dict[str, str] | None = None) -> web.Response:

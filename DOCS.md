@@ -3,7 +3,7 @@
 ## Installation
 
 1. In Home Assistant open **Settings -> Add-ons -> Add-on Store**.
-2. Open the menu (three dots) -> **Repositories** and add the URL of the repository that hosts this add-on (the `url` in `repository.yaml`, for example `https://github.com/makserge/car_media_hub`).
+2. Open the menu (three dots) -> **Repositories** and add the URL of the repository that hosts this add-on (the `url` in `repository.yaml`, for example `https://github.com/example/ha-car-media-hub`).
 3. Install **Car Media and Trips**, review the options, and start it. A **Car Media and Trips** entry appears in the sidebar (Ingress).
 
 ## How it works
@@ -51,7 +51,7 @@ hashed or downloaded again until that much is free, or for at most 2 days) inste
 and the status bar names it and the space it needs. Other releases go on meanwhile, also from the
 same source. Only an archive that could never fit on the disk fails. Downloads, staging and the library usually share the Home Assistant data
 disk (database, backups), so keep a comfortable margin. Approving a release **copies** it when staging
-and library are on different mounts (for example staging in `/share`, the 0.1 default; the current
+and library are on different mounts (for example staging in `/share`; the
 default keeps both in `/media`, see [Folders](#folders)): it then briefly needs the release's size
 free a second time, until the staging copy is removed. The copy is
 refused when it would leave less than 1 GiB free (the release stays pending; the panel says
@@ -92,8 +92,14 @@ refused when it would leave less than 1 GiB free (the release stays pending; the
 | `region_storage_dir` | /share/car_media_hub/regions | Folder of the offline map regions (one sub-folder per region). Must be below `/share`, `/media`, `/config` or `/data/regions` (`/data` otherwise and `/addon_config` are refused: `/data` is part of every add-on backup, `/addon_config` is not a mount inside the container; `regions/**` is excluded from add-on backups), not a mount root, and never the library, staging or inbox folder nor contain or lie inside one (the add-on refuses to start). See [Offline map regions](#offline-map-regions). |
 | `region_max_file_mb` | 8192 | Largest single region file for an upload or an import from a URL on the Regions page (1-200000). Uploads and imports also keep `min_free_space_gb` free (checked before, and every 64 MiB while streaming, also when the size is not stated) and are aborted below it. |
 | `region_import_max_hours` | 6 | Overall time limit of one import from a URL, in hours (0-720, 0 = no limit). The partial download is kept and resumes. |
-| `region_transfer_gzip` | true | Keep a gzip copy of every `routing.tar` and `places.sqlite` (`routing.tar.gz`, `places.sqlite.gz`, built in the background after the file is hashed) and offer it in the catalogue as `transfer`, so the car app downloads the compressed file and unpacks it (the installed file is the same). Costs about 30-50 % of those files in extra disk space. Off deletes the copies. See [Compressed downloads](#compressed-downloads-gzip-copies). |
+| `region_store_compressed` | true | Store `routing.tar` and `places.sqlite` on the share only as gzip (`routing.tar.gz`, `places.sqlite.gz` in the region folder, described by `files.json`) and offer the stream in the catalogue as `transfer`, so the car app downloads the compressed file and unpacks it (the installed file is the same). Maps stay as they are; a file that gzip does not shrink below 95 % stays as it is. Plain files exist only briefly (upload, import, conversion). Off: files get a description but are not compressed. See [Unified region folder](#unified-region-folder-compressed-only-storage). |
+| `region_plain_on_demand` | true | An older car app asks for the plain `routing.tar` / `places.sqlite`: the add-on unpacks the stored file once into a temporary plain copy (`/share/car_media_hub/plain-cache/`) and serves it (`503 plain_preparing` + `Retry-After: 30` until it is ready). Off: such an app gets `503 plain_unavailable` ("update the app"). |
+| `region_plain_ttl_min` | 60 | A plain copy is deleted this many minutes after its last request (1-10080); also when the file is replaced or deleted and at every add-on start. |
+| `region_plain_cache_gb` | 12 | Upper limit of all plain copies together (1-10000 GB); the oldest go first, a file larger than the limit is not unpacked. |
 | `charger_refresh_days` | 7 | The add-on builds the charger database for the car app itself, this often (1-365 days; 0 = automatic refresh off, the **Refresh now** button on the Regions page still works). See [Charger database](#charger-database). |
+| `vehicle_export_enabled` | true | Accept the vehicle values the car app sends to `POST /api/vehicle/samples` (needs `sync_enabled`), publish them as `sensor.car_media_hub_vehicle_*` and show them on the **Vehicle** page. See [Vehicle values](#vehicle-values). |
+| `vehicle_raw_days` | 90 | Raw vehicle samples are kept this many days (7-3650); hourly minimum/mean/maximum are kept without limit. |
+| `vehicle_statistics_import` | false | Import the stored vehicle history hourly into Home Assistant's long-term statistics (`car_media_hub:vehicle_*`) with the original time stamps, for `statistics-graph` cards. Needs a Home Assistant version that lets add-ons call `recorder/import_statistics`; if it is refused the log says so and the add-on stops trying until its next start. |
 | `charger_source_url` | (empty) | Optional direct address of the Bundesnetzagentur Ladesaeulenregister CSV. Empty = the add-on finds the newest CSV link on the Bundesnetzagentur page. Set it when the Regions page says the landing page cannot be read or has changed (see *Troubleshooting the charger download*). |
 
 ## Status bar and library
@@ -214,10 +220,6 @@ block on the **Media** page and download the file yourself, see [Download in the
 File names come from the URL or from the server's `Content-Disposition` header (for links like
 `download.php?id=5`). Only http and https links are followed.
 
-Custom link parsers (your own `.py` files in `/config/parsers/`, `rss_parser`, `parsers_dir`) are not
-supported. Files left in that folder are ignored, and a `parser` or `parsers_dir` key in
-`sources.json` only logs a warning.
-
 ## Download in the add-on browser
 
 Some sites hide the file behind several pages (a button, a form, a waiting page, a captcha). The add-on does
@@ -240,11 +242,41 @@ not click through them by itself; it gives you a browser of its own for that. It
    in `/data/browser-profile`, so a site you logged in to remembers you. Pages are never cached: every click on a feed
    item loads that item's page again.
 
+**Links through trackers and ads.** Feed links that go through click trackers, ad redirectors, feed proxies or consent pages are
+resolved by the add-on itself before the browser opens them (it follows the chain through the same network filter, up to 15 hops,
+and recognises loops), so the browser goes straight to the article; the page's own canonical address is preferred. If an advertising
+page still appears, the browser goes to the real address again; if that fails too, the message names the reason and the link
+below it opens the real page in your own browser.
+
 **New tabs and pop-ups.** The browser has exactly one tab, the one you see. A link or form that wants a new tab
 (`target="_blank"`) opens in that tab, and `window.open` only works right after your own click. If a page still manages
 to open a new tab or window (advertisements do), it is closed at once, unless you clicked or pressed a key during the last
 3 seconds and the tab was opened by the viewed page: then its address is loaded in the viewed tab (when it is an allowed
 http(s) address) and the extra tab is closed. The viewed tab is never taken over by an ad that nobody asked for.
+
+**When the browser cannot show a page** it says so in the middle of the viewer, in place of the picture, with a link
+that opens the item in your own browser and a way back to the Media page; the viewer is never just empty:
+
+- *The embedded browser could not start*: the reason follows. *Chromium is not installed in this add-on image* means the
+  image was built without it (an offline test build that uses its own Dockerfile has no Chromium, no Xvfb and no `browser`
+  user): `browser_enabled` cannot work there until the add-on is rebuilt with the shipped Dockerfile. *The Chromium
+  sandbox cannot work in this container* is explained under *Security of the browser*. While such a reason holds, the
+  Media page shows it above the feed and the item titles open in your own browser again, as with the option off; the
+  add-on also logs it at its start (`browser: browser_enabled is on, but the browser cannot run: ...`).
+- *The browser could not show this page*: the address was refused (a private, local or Home Assistant address, more
+  than 12 redirects after one click, a redirect loop, a link that only leads to an advertising page), did not answer, or is a
+  file and not a page. **Close this message** shows what is behind it.
+  Reloading the viewer page asks for the item again.
+- *Chromium exited at start ... belongs to another user*: files in the browser's profile `/data/browser-profile` were
+  written by another user than `browser`, so Chromium cannot use it. Stop the add-on, delete that folder (the logins
+  saved in the embedded browser are lost) and start it again; the add-on does not change the owner of files itself.
+- *The browser is running but gives no picture*: Chromium sent neither frames nor a screenshot for six seconds; use
+  Reload, and look for the lines starting with `browser:` in the log.
+- *No connection to the add-on*: the page loaded but its WebSocket closes at once (the add-on restarts, or a proxy in
+  front of Home Assistant does not pass WebSockets).
+
+Smaller notes (a blocked frame, a refused redirect, a refused download) appear in a bar under the picture; a click on
+the bar removes it.
 
 Limits: the inbox takes archives (`.zip .rar .7z .tar .tar.gz .tgz .tar.bz2 .tar.xz`) and folders. Other files are
 cancelled (the list under the picture says so). The size limit is `max_release_size_mb`. It is Chromium without sound or
@@ -336,8 +368,8 @@ wrapper (which sources files below `HOME`); if only the wrapper exists, `HOME` i
 
 Chromium (about 150-250 MB) is installed in the image from Debian's packages (`chromium`, `xvfb`, `fonts-freefont-ttf`,
 `fonts-liberation`, for `amd64` and `aarch64`), so the browser works out of the box; nothing is downloaded at run time. The first
-build takes a few minutes and the image is larger. If the browser says it cannot find Chromium, the image is an old or incomplete
-build: update or rebuild the add-on and read the apt step of the build log. With `xvfb` (installed too) Chromium runs on a virtual screen as a normal, not
+build takes a few minutes and the image is larger. If the viewer says that Chromium is not installed, the image is an old or incomplete
+build, or one made with another Dockerfile: update or rebuild the add-on and read the apt step of the build log. With `xvfb` (installed too) Chromium runs on a virtual screen as a normal, not
 headless, browser; this passes the human checks of sites such as Cloudflare more often, but not always: they also
 look at the graphics hardware, which a container does not have. If a check never passes, open the page with the
 arrow next to its title in your own browser.
@@ -346,8 +378,7 @@ arrow next to its title in your own browser.
 
 With `sync_enabled` on and a valid `sync_token`, the add-on serves `library_dir` on its own port
 8100, separate from the web UI, for the **CarNavigationHelper** car app (and, optionally, **cyp**
-directly). It speaks exactly the protocol of rss_downloader's content sync, so neither client needs
-a change.
+directly).
 
 - `GET /api/v1/files` returns a JSON list of `name` (path relative to `library_dir`, e.g.
   `Album/CD 1/01.mp3`), `size`, `mtime` (when the file arrived in the library) and `sha256`
@@ -408,8 +439,7 @@ either (the Log names it), because that would create the library. While the sync
 and `staging_dir` lies inside the missing `library_dir`, nothing is downloaded or imported either (the
 status bar and the *library unavailable* notification say why) until the folder exists or you press
 **Confirm**. The default layout keeps staging outside the library
-(`/media/.car_media_hub/staging`). While the sync API is enabled, or after rss_downloader's history was
-imported, an approval does not create a missing `library_dir` either: the
+(`/media/.car_media_hub/staging`). While the sync API is enabled, an approval does not create a missing `library_dir` either: the
 release stays pending and a persistent notification says why, until you create the folder or press
 **Confirm** in the status bar (then the next approval creates it). The status bar shows this
 reason and the **Confirm** button even when the sync API is off or not listening. **Confirm**
@@ -466,6 +496,19 @@ add-on after a Home Assistant restart or send any upload):
 | `sensor.car_media_hub_month_energy` | kWh of trips that started in the current calendar month (UTC) |
 | `sensor.car_media_hub_average_consumption` | kWh/100 km over all trips that have a kWh value |
 
+### Vehicle values
+
+`POST /api/vehicle/samples` (same port and token) takes batches of sampled vehicle signals (at most 5000 rows and
+5 MB per request, `413` beyond that; re-sending is safe). They appear as `sensor.car_media_hub_vehicle_soc`,
+`..._hv_power`, `..._v12`, `..._speed`, `..._odometer` and so on (with `device_class`, `state_class` and unit, so
+Home Assistant records long-term statistics), on the **Vehicle** page with one history chart per signal, and, with
+`vehicle_statistics_import`, as statistics with their original time stamps. A ready-made dashboard is
+`docs/lovelace-vehicle.yaml` (also copied to `/share/car_media_hub/lovelace-vehicle.yaml` at start). Contract,
+examples and the details of publishing and retention: `docs/VEHICLE_API.md`.
+
+All Home Assistant sensors of the add-on are published again every 10 minutes and when Home Assistant has started,
+so a Home Assistant restart no longer needs an add-on restart.
+
 ### EV settings
 
 `GET /api/settings/ev` and `PUT /api/settings/ev` (same token) store the car app's EV settings (operator
@@ -510,29 +553,33 @@ your home network. cyp copies new files into the MPD music folder and never dele
 |---|---|
 | Log or status says `Sync API not started` | Enable `sync_enabled`, check the token (16+ printable characters, no spaces), restart |
 | The list answers `503` `library_unavailable` | `library_dir` is missing, not a folder or unreadable (a network share that is down, a permission or I/O error): fix the option or the mount |
-| The add-on does not start after entering 8100 in the Network section | Another add-on (for example rss_downloader) still publishes host port 8100: stop it, or use another host port |
-| "Cannot reach the server" in the car app | Check the address, the host port in the Network section (rss_downloader must not hold it), and that the phone is on the same Wi-Fi |
+| The add-on does not start after entering 8100 in the Network section | Another add-on still publishes host port 8100: stop it, or use another host port |
+| "Cannot reach the server" in the car app | Check the address, the host port in the Network section, and that the phone is on the same Wi-Fi |
 | "Wrong token" | Copy the token again: it must match exactly |
 | A file is missing in the list | Check **Sync API** in the status bar for left-out names (empty files and symbolic links are not listed there); new releases need 1-2 minutes |
 
 ## Offline map regions
 
 The add-on can host offline map regions (map, routing tiles and an address database) for the car app, which downloads them
-from the add-on when it is reachable. The regions are plain files in `region_storage_dir` (default
-`/share/car_media_hub/regions`, the Samba share `share`), one folder per region:
+from the add-on when it is reachable. The regions are folders in `region_storage_dir` (default
+`/share/car_media_hub/regions`, the Samba share `share`), one folder per region, in the **unified region folder layout**: the same
+folders are what the car app reads from a USB stick (see [Unified region folder](#unified-region-folder-compressed-only-storage)):
 
 ```
 /share/car_media_hub/regions/<regionId>/
-    map.pmtiles       PMTiles v3 map (planetiler, OpenMapTiles)
-    routing.tar       Valhalla tile extract
-    places.sqlite     address and place database
     manifest.json     id, name {de,en}, bounds [west,south,east,north], version, source, license, created, routingGroup
-    files.json        written by the add-on: size, mtime and SHA-256 of each file (do not edit)
-    routing.tar.gz    written by the add-on (option region_transfer_gzip): gzip copy for the download (do not edit)
-    places.sqlite.gz  written by the add-on, likewise
-    transfer.json     written by the add-on: size, mtime, SHA-256 of each .gz and the plain file it was built from (do not edit)
+    files.json        portable description of the files (layout 1): plain size + SHA-256 and the stored objects with their parts
+                      (written by the add-on, last and atomically; do not edit)
+    map.pmtiles       PMTiles v3 map (planetiler, OpenMapTiles), stored as it is
+    routing.tar.gz    Valhalla tile extract, gzip (or routing.tar.gz.001, .002 ... when it would pass 4 GiB - 1)
+    places.sqlite.gz  address and place database, gzip
     want.json         written by the add-on (Regions page): wanted, wantedAt, wantedBy, removeRequested, removeAt (do not edit)
+    .store-cache.json add-on private: hashes of plain files not stored yet, "verified" records (ignored when the folder is copied)
 ```
+
+A plain `routing.tar`, `places.sqlite` or `map.pmtiles` that you upload, import, copy in by hand or that an older add-on left is
+"pending plain": the add-on hashes it, stores it (gzip for routing and places) and writes its entry in `files.json`; the plain
+routing/places file is deleted only after the stored copy was verified.
 
 Reports of car apps are kept in `<region_storage_dir>/.devices/<deviceId>.json` (written by the add-on, see below).
 
@@ -557,7 +604,7 @@ has a map. `manifest.json` example:
   `state`, `install`, `remove`, `installRevision`, `removeRevision` and `files`; each file has `kind` (`map`, `routing`, `places`), `name` (the file name the app stores:
   `<id>.pmtiles`, `<id>-tiles.tar`, `<id>-places.sqlite`; the routing file of a routing group is `<routingGroup>-<sha8>-tiles.tar`, see below), `url` (relative to the add-on base address, for example
   `/api/regions/files/oberpfalz/map.pmtiles`), `bytes` (`sizeBytes` repeats it), `sha256`. Only regions with a map file are listed.
-  The SHA-256 of a file is computed once in a background thread and stored in `files.json`; until then the region has
+  The SHA-256 of a plain file is computed once in a background thread (a stored file that was copied in is verified instead, see below); until then the region has
   `"state": "hashing"`, `"hashing": [{"kind": "map", "progress": 0.42}]` and an empty `files` list, so a client never offers a
   file whose hash is not known (a file whose modification time is younger than 30 seconds, or whose size changed between two scans, waits for the copy to finish first and is neither listed nor served). The answer
   is `503` while `region_storage_dir` cannot be read.
@@ -642,13 +689,19 @@ has a map. `manifest.json` example:
   id must match the pattern above; links, folders and any other name give `404`). One byte range is supported (`bytes=a-b`,
   `a-`, `-n`, answer `206`; a range behind the end gives `416`; several ranges or a malformed header are ignored and the whole
   file is sent), with `ETag` (the strong ETag is the file's SHA-256 in quotes, `"<64 hex>"`, the same value as the catalogue's `sha256`), `Last-Modified` and
-  `If-Range` (a range request is only honoured when `If-Range` names the current ETag or date, else the whole file is sent). The hash comes from `files.json`
-  (valid while size and modification time match), so a resumed request right after an add-on restart is served without reading the file again. Files are sent with `sendfile` (in 256 KiB steps); one client may run 8 downloads at once and the add-on 16 in total (more get
+  `If-Range` (a range request is only honoured when `If-Range` names the current ETag or date, else the whole file is sent). The hash comes from `files.json` (a stored file counts as verified while the size, modification time, inode and ctime of every part
+  match the private cache), so a resumed request right after an add-on restart is served without reading the file again. Files are sent with `sendfile` (in 256 KiB steps); one client may run 8 downloads at once and the add-on 16 in total (more get
   `503` with `Retry-After: 2`; every file response says `X-Max-Streams: 8`; a download that has not accepted data for 30 s, for example of a car that fell asleep, gives up its slot to the next request). Like all of the sync API the requests need `Authorization: Bearer <sync_token>` and only
   `GET`/`HEAD` are accepted.
-- `GET` and `HEAD /api/regions/files/<id>/routing.tar.gz` and `.../places.sqlite.gz` serve the gzip copies exactly like the plain
-  files (range, `If-Range`, strong `ETag` = the SHA-256 of the `.gz` bytes, `X-Max-Streams`, the same stream budget); only a copy the
-  catalogue offers is served, else `404` or `503`.
+- `GET` and `HEAD /api/regions/files/<id>/routing.tar.gz` and `.../places.sqlite.gz` serve the stored gzip stream (all parts of a split
+  file as ONE stream) exactly like the plain files (range, `If-Range`, strong `ETag` = the SHA-256 of the stored stream, `X-Max-Streams`,
+  the same stream budget); this is the catalogue's `transfer.url`. `map.pmtiles` of a map that is split in parts is served as one plain
+  file. Part names (`*.001`), `files.json` and every other name give `404`.
+- **Older car apps** ask for the plain `routing.tar` / `places.sqlite` of a file that is stored as gzip: the add-on unpacks it once
+  into the plain cache (outside the regions folder), checks the plain size and SHA-256 against `files.json` and serves it like a normal
+  file. Until it is ready the answer is `503 {"error":"plain_preparing"}` with `Retry-After: 30`; with `region_plain_on_demand` off or
+  no space it is `503 {"error":"plain_unavailable","detail":"update the app"}` without `Retry-After`. The app's own SHA-256 check means
+  nothing wrong is ever installed.
 - Neighbouring regions can share one routing archive (Valhalla routes cannot cross the border of separate archives): give the
   regions the same `routingGroup` in their manifests and put `routing.tar` into one of them (the first by id that has one;
   the files of the others are ignored). Every region of the group then lists the same routing file (`name`
@@ -657,33 +710,72 @@ has a map. `manifest.json` example:
   uses `<id>-tiles.tar`, which can therefore never equal a group's name). The name is plain and ends with `-tiles.tar`; the app only needs
   it to be unique and to carry the extension of its kind.
 
-### Compressed downloads (gzip copies)
+### Unified region folder (compressed-only storage)
 
-With `region_transfer_gzip` (default on) the add-on keeps a gzip copy next to every `routing.tar` and `places.sqlite` of at least 1 MiB
-(maps are not compressed: their tiles are gzip inside already). A single background thread builds them one after the other once the
-plain file is hashed and no upload or import writes it (gzip level 6, one member, `mtime` 0 and no file name in the header, so the same
-file always gives the same bytes). The catalogue then has an extra, optional `transfer` object in that file entry:
+The folder of a region on the share is the same layout the car app reads from a USB stick: copy the contents of
+`/share/car_media_hub/regions` to `<stick>/Android/data/<appId>/files/carnav-update/` (or back) with Explorer or `cp -r`, no tool
+needed (the app ignores `want.json`, `.devices`, temp files and `.store-cache.json`). `tools/make_usb_pack.py` of the project builds
+the same folders on a PC. There is no `MANIFEST.json` any more.
+
+**`files.json` (layout 1)** describes every file by its plain size and SHA-256 and by its stored form:
+
+```json
+{"layout": 1, "created": "2026-11-25T10:00:00Z", "writer": "car_media_hub 0.0.7",
+ "files": {"routing.tar": {"kind": "routing", "bytes": 5654000000, "sha256": "<plain>",
+   "storage": {"encoding": "gzip", "bytes": 5100000000, "sha256": "<stored stream>",
+               "parts": [{"file": "routing.tar.gz.001", "bytes": 2147483648, "sha256": "..."}, {"file": "routing.tar.gz.002", "bytes": 2147483648, "sha256": "..."},
+                         {"file": "routing.tar.gz.003", "bytes": 805032704, "sha256": "..."}]}},
+  "map.pmtiles": {"kind": "map", "bytes": 65959026, "sha256": "<plain>",
+   "storage": {"encoding": "identity", "bytes": 65959026, "sha256": "<same>", "parts": [{"file": "map.pmtiles", "bytes": 65959026, "sha256": "<same>"}]}}}}
+```
+
+- **Stored objects.** `encoding` is `gzip` (stored name `<plain name>.gz`: one gzip member, level 6, mtime 0) or `identity` (the plain name).
+  The add-on stores routing and places as gzip when the result is at most 95 % of the plain size (and at least 1 MiB), everything
+  else as it is (a map's tiles are compressed already).
+- **FAT32.** A stored object of at most 4 GiB - 1 is ONE file. A bigger one is cut into parts of 2 GiB named `<stored name>.001`,
+  `.002` ... (up to 999; a single file is never numbered), on the share as well as on a stick, so the same folder fits a FAT32 stick.
+  Manual recovery: `cat routing.tar.gz.* | gunzip > routing.tar`.
+- **Validation.** A bad entry makes that one file unusable and shows a problem text on the Regions page, never a crash; a layout other than
+  1 ignores the folder's files with the text "update the add-on". Unknown keys are ignored.
+- **Copy in.** A folder copied into the share is adopted: its files are listed only when every part exists with the recorded size
+  (else the page says "incomplete (copy in progress?)"), and after 30 seconds without change the verify job checks, one file at a time:
+  each part's size and SHA-256, the whole stored stream, and for gzip the unpacked size and SHA-256 (unpacking is capped at the recorded
+  size). While that runs the catalogue says `state: "hashing"`. A file that fails is "damaged" (problem text), is not offered or served and
+  nothing is deleted. The result is cached in `.store-cache.json`, keyed by size, mtime, inode and ctime of every part, so a copy of the
+  cache never vouches for copied files.
+- **Ingest.** Uploads and imports still write a plain temporary file and rename it to the plain name; then one background thread stores
+  it: gzip streamed into temporary parts (`.store-<kind>-<hex>.NNN.part`), the result verified against the plain SHA-256, the parts renamed,
+  `files.json` written, and only then the plain file deleted (a crash leaves the plain file, and it is deleted at the next scan when it
+  equals a verified stored copy). It needs about 60 % of the plain size plus `min_free_space_gb` free. Replacing a file deletes the old
+  stored parts after the new description is written; deleting a file on the Regions page removes its parts, entry and plain copy.
+- **One-time conversion.** At the first start of this version the same worker converts the plain files that earlier versions left: the
+  old hash cache `files.json` provides the hashes, an existing `routing.tar.gz` / `places.sqlite.gz` with its `transfer.json` is reused as
+  the stored object after a check against the plain hash (nothing is compressed twice), `transfer.json` is deleted. Nothing has to be run
+  by hand; `tools/region_layout.py convert` does the same offline for a copy of the share.
+- **Catalogue.** `url`, `bytes` and `sha256` of a file are always the plain file (older apps download that); a gzip file adds the optional
+  `transfer` object:
 
 ```json
 {"kind": "routing", "name": "oberpfalz-tiles.tar", "url": "/api/regions/files/oberpfalz/routing.tar", "bytes": 107581440,
  "sizeBytes": 107581440, "sha256": "<sha of the plain .tar>",
- "transfer": {"encoding": "gzip", "url": "/api/regions/files/oberpfalz/routing.tar.gz", "bytes": 41234567, "sha256": "<sha of the .gz bytes>"}}
+ "transfer": {"encoding": "gzip", "url": "/api/regions/files/oberpfalz/routing.tar.gz", "bytes": 41234567, "sha256": "<sha of the stored stream>"}}
 ```
 
-- `url`, `bytes` and `sha256` still describe the plain file the app installs; a car app that does not know `transfer` ignores it and
-  downloads the plain file as before. A current app downloads the `.gz` (resumable, parallel ranges like any region file), checks its
-  size and SHA-256, unpacks it and checks the plain size and SHA-256 before it installs the file.
-- For a routing group the `transfer` url points to the copy in the providing region, like the plain url.
-- A copy is offered and served only while it was built from the plain file with the listed `sha256` (`transfer.json` records the
-  source hash and size). When the plain file is replaced (upload, import, Samba copy) the old copy is no longer offered, it is deleted
-  once the new file is hashed, and a new one is built. Deleting a file on the Regions page deletes its copy too. Unfinished copies
-  (`.gzip-<kind>-<hex>.part`) are removed at the start and after 24 hours.
-- A file that does not get below 95 % of its size (random-like data) is recorded as `skipped` in `transfer.json` and sent plain; it is
-  not tried again until the file changes. A build needs free space for one more copy of the plain size plus `min_free_space_gb`; without
-  it the file is sent plain and the build is tried again at a later rescan.
-- Disk: the copies take about 30-50 % of the routing and places files (a places file measured 29 %: 50.5 MB -> 15.1 MB). The Regions
-  page shows per file `compressed 15.1 MB`, `compressing 40%` or `sent uncompressed (does not compress)`.
-- Note that `region_max_file_mb` (default 8192 MB) limits uploads and imports: a routing file above 8 GB needs a higher value.
+  `transfer.bytes` is the whole stored stream even when it is split on disk (the add-on serves the parts as one stream). For a routing
+  group the `transfer` url points to the stored file of the providing region, like the plain url. A current app downloads the stream
+  (resumable, parallel ranges), checks its size and SHA-256, unpacks it and checks the plain size and SHA-256 before it installs the file.
+- **Routing groups in the folder.** The routing file of a group lives once, in the provider's folder (the first region by id whose manifest
+  has the `routingGroup` and a `routing.tar` entry); the other members only carry the same `routingGroup`. A second folder of the group
+  that also has a routing entry is ignored.
+- **Disk.** Stored routing and places take about 30-50 % of their plain size (a places file measured 29 %: 50.5 MB -> 15.1 MB). The Regions
+  page shows per file `stored gzip 15.1 MB (plain 50.5 MB)`, the number of parts, `storing 40%`, `checking 60%` and the plain copy state.
+- **Plain copies for older apps** (`region_plain_on_demand`) are the only plain files; they live in `/share/car_media_hub/plain-cache/`, one at
+  a time is unpacked, and they are deleted after `region_plain_ttl_min` minutes without a request, when the file changes, at the add-on
+  start, and oldest first above `region_plain_cache_gb`. Restoring plain files in the regions folder is not offered.
+- Note that `region_max_file_mb` (default 8192 MB) limits uploads and imports of a plain file: a routing file above 8 GB needs a higher value.
+- Downgrading to an add-on version before 0.0.7 is not supported for converted folders (it would see regions without plain files).
+- Chargers: `.resources/chargers/` gets a layout-1 `files.json` (identity entries, kind `chargers`) whenever the add-on builds the database
+  or the manifest is read, so a copy of that folder on a stick can be verified. Chargers stay plain.
 
 ### The Regions page
 
@@ -757,8 +849,9 @@ Building a map needs gigabytes of RAM and hours of CPU, so build the pack on a P
 
 1. In the CarNavigationHelper project, run `tools/build_region_pack.py` (see `tools/README_REGION_PACKS.md`): it builds or
    collects `map` (planetiler), `routing` (Valhalla `tiles.tar`) and `places` (`tools/build_address_db.py`) for the region.
-2. Copy the folder to the share as `/share/car_media_hub/regions/<id>/` (build with `--no-compress`, or do not copy the
-   `*.gz` files the tool also writes: the add-on makes its own compressed copies and ignores those) (Samba `\\<ha>\share\car_media_hub\regions\<id>`). The
+2. Copy the folder to the share as `/share/car_media_hub/regions/<id>/` (Samba `\\<ha>\share\car_media_hub\regions\<id>`). A folder written
+   by `tools/make_usb_pack.py` or `tools/region_layout.py` (with `files.json`) is adopted and verified as it is; a folder of plain files
+   from `build_region_pack.py` (the `*.gz` files of `--compress` are ignored) is stored by the add-on itself. The
    names `<id>.pmtiles`, `<id>-tiles.tar` and `<id>-places.sqlite` that the tool writes are renamed to `map.pmtiles`,
    `routing.tar` and `places.sqlite` by the add-on; add a `manifest.json` (or create the region on the page first and copy
    the files into its folder).
@@ -903,15 +996,11 @@ missing (see *Missing library*), so prefer a sibling folder such as the default 
 from one to the other. The default `staging_dir`, `/media/.car_media_hub/staging`, is therefore on
 the library's mount but outside `library_dir` (a dot folder: hidden in the media browser and never
 served by the sync API), so an approval is an instant rename that needs no extra space. With staging
-in `/share` (the default of version 0.1) and the library in `/media`, every approval **copies** the
+in `/share` and the library in `/media`, every approval **copies** the
 release and briefly needs its size free a second time, until the staging copy is removed. The
 default is an instant rename only while `library_dir` is on the local `/media` storage, as the
 default `/media/music` is: a library under `/share` or on network storage mounted in `/media` is
-another mount, so put `staging_dir` next to it on the same storage, or accept the copy. After an
-update from 0.1, Home Assistant keeps only the options you saved: if you saved the Configuration tab
-with 0.1, `staging_dir` stays `/share/car_media_hub/staging` until you change it; if you never saved
-it, the new default applies at once. Releases that are pending in the old folder at that moment are
-still approved from there (by a copy); once none is left, the old folder can be deleted. The inbox
+another mount, so put `staging_dir` next to it on the same storage, or accept the copy. The inbox
 can stay in `/share`.
 
 With `delete_source` on, inbox releases need no net space for an approval, because the inbox

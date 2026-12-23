@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_snippet_detects_401_and_offers_reload():
     js = SESSION_GUARD_JS
-    assert "401" in js and "Session expired - reload this page" in js
+    assert "401" in js and "Reconnecting" in js
     assert "window.top" in js and "location.reload()" in js and "Reload" in js
     assert "window.fetch" in js and "XMLHttpRequest" in js and "probe" in js
     assert "cmhSession" in js and "if(window.cmhSession)return" in js  # installed once per window
@@ -75,4 +75,4 @@ async def test_pages_are_served_with_the_handler(tmp_path):
     app.router.add_get("/", h)
     async with TestClient(TestServer(app)) as c:
         r = await c.get("/")
-        assert "Session expired - reload this page" in await r.text()
+        assert "Reconnecting" in await r.text()

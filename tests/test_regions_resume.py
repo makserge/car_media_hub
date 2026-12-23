@@ -552,7 +552,8 @@ async def test_import_interrupted_by_a_restart_is_picked_up_at_start(root, origi
     await finished(job)
     assert job.state == "done" and job.resumed_from >= 100_000, job.error
     assert (root / "imp-1" / "map.pmtiles").read_bytes() == data
-    # the SHA-256 streamed in is stored: served at once, no second read of the file
+    # the SHA-256 streamed in is stored: served at once, no second read of the file (the descriptor has it once stored)
+    await wait_hashed(m2)
     cache = json.loads((root / "imp-1" / "files.json").read_text())["files"]["map.pmtiles"]
     assert cache["sha256"] == hashlib.sha256(data).hexdigest()
     region = (await m2.rescan())[0]

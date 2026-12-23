@@ -127,7 +127,9 @@ class FakeRequest:
     pass
 
 
-async def test_feed_api_drops_unsafe_links():
+async def test_feed_api_drops_unsafe_links(monkeypatch):
+    monkeypatch.setattr(br, "find_binary", lambda: "/usr/bin/chromium")  # an image with the browser
+    monkeypatch.setattr(br, "unprivileged_user", lambda: None)
     links = ["https://example.com/a", "javascript:alert(document.cookie)", "data:text/html,<script>1</script>",
              "  JAVASCRIPT:alert(1)", "vbscript:x", "file:///etc/passwd", "/relative", "http://example.com/x y", ""]
     ctl = SimpleNamespace(sources=[FakeSource(links)], cfg=SimpleNamespace(browser_enabled=False))
@@ -136,7 +138,8 @@ async def test_feed_api_drops_unsafe_links():
     assert [it["link"] for it in body["sources"][0]["items"]] == ["https://example.com/a", "", "", "", "", "", "/relative", "", ""]
     assert body["browser"] is False
     ctl.cfg.browser_enabled = True
-    assert json.loads((await feed_web._feed_api(ctl)).body)["browser"] is True
+    body = json.loads((await feed_web._feed_api(ctl)).body)
+    assert body["browser"] is True and body["browser_problem"] == ""
 
 
 def test_rss_source_filters_links_at_the_source():

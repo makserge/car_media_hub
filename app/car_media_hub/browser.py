@@ -34,11 +34,12 @@ from aiohttp import web
 
 from .browser_proc import (
     MAX_LIFETIME_SECONDS, build_browser_env, chromium_args, chromium_version_problem, is_wrapper_script, read_chromium_version, detect_sandbox_support, harden_data_dir, kill_user_processes,
-    popen_drop_kwargs, ensure_sticky_dir, prepare_incoming, prepare_profile, read_small_file, unprivileged_user,
+    popen_drop_kwargs, ensure_sticky_dir, foreign_profile_entry, prepare_incoming, prepare_profile, read_small_file, unprivileged_user,
 )
 from .browser_proxy import FilteringProxy
 from .config import ARCHIVE_EXTS
 from .session_guard import SESSION_GUARD_TAG
+from .link_resolver import Resolution, SafeFetcher, is_ad_url, is_consent_url, resolve_link, unwrap_fully
 from .netguard import BlockedURL, check_navigation_url, safe_download_name
 
 log = logging.getLogger(__name__)
@@ -48,9 +49,10 @@ BROWSER_KEY = web.AppKey("car_media_hub.browser", object)
 WIDTH, HEIGHT = 1280, 800  # the first size of the page (the viewer then sends its own)
 WINDOW = (2560, 1600)  # the Chromium window: its content area (window minus toolbar) must be larger than any page size, or screenshots are cut
 MAX_PAGE = (2560, 1440)  # the largest page size the viewer may ask for (inside WINDOW, with room for the toolbar)
-ALLOWED_REDIRECTS = 3  # redirects (HTTP, script or refresh) allowed after a click or an opened address; the next one is refused. 0 = none, -1 = no limit here
+ALLOWED_REDIRECTS = 12  # redirects (HTTP, script or refresh) allowed after a click or an opened address; the next one is refused. 0 = none, -1 = no limit here
 NAV_WINDOW = 10.0  # seconds after a click, key press or opened address in which ONE page load is expected
-MAX_REDIRECTS = 3  # redirects (HTTP or by script) after a click or an opened address; the next one is stopped
+SAME_PAGE_LIMIT = 4  # one address may load this many times after a click (consent / cookie walls come back to it); more is a loop
+MAX_REDIRECTS = 12  # redirects (HTTP or by script) after a click or an opened address; the next one is stopped
 IDLE_SECONDS = 600  # stop Chromium this long after the last viewer left (and no download runs)
 START_TIMEOUT = 25.0
 DOWNLOAD_GESTURE_SECONDS = 5.0  # ONE download is allowed this long after a click or key press of the viewer (then the window is used up)
@@ -60,6 +62,9 @@ SHARP_DELAY = 0.4
 FRAME_GAP = 0.05  # seconds between two frames asked of Chromium (about 20 per second at most)
 POPUP_GESTURE_SECONDS = 3.0  # a new tab / window opened this long after a click or key press of the viewer was asked for
 POPUP_GRACE_SECONDS = 4.0  # an asked-for window may take this long to learn its address (or to start a download) before it is closed
+CAST_TRIES = 12  # Chromium refuses the screencast while a page is being committed ("Not attached to an active page"): asked again
+CAST_RETRY_SECONDS = 0.25
+PICTURE_WAIT = 6.0  # a viewer that got no picture this long after a page was committed gets a screenshot, or is told why not
 REAL_CHROMIUM = "/usr/lib/chromium/chromium"  # Debian: the binary behind the /usr/bin/chromium wrapper script
 BINARIES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")
 # runs in every page and frame: a new tab or window would be a second picture nobody sees
@@ -111,6 +116,11 @@ def _png_size(data: bytes) -> tuple[int, int] | None:
 
 class BrowserError(Exception):
     pass
+
+
+class BrowserUnavailable(BrowserError):
+    """The browser cannot run in this image or container at all (no Chromium, no browser user, no sandbox, too old):
+    asking again does not help, the add-on has to be rebuilt or an option changed."""
 
 
 def _guard_request_url(url: str) -> None:
@@ -208,6 +218,26 @@ class _Viewer:
         self.event.set()
 
 
+NO_CHROMIUM = ("Chromium is not installed in this add-on image (the shipped Dockerfile installs the Debian package "
+               "'chromium'; a build without it, such as an offline test build, has no browser). Rebuild the add-on with the "
+               "shipped Dockerfile, or switch browser_enabled off")
+
+
+def unavailable_reason(cfg: Any) -> str:
+    """Why the embedded browser cannot run in this image although ``browser_enabled`` is on, or "". Only what is
+    known without starting a process (Chromium installed? the unprivileged user there?); the Media page then opens the
+    feed items in the person's own browser and says why, instead of leading into a viewer that stays empty."""
+    if not getattr(cfg, "browser_enabled", False):
+        return ""
+    if not find_binary():
+        return NO_CHROMIUM
+    try:
+        unprivileged_user()
+    except RuntimeError as exc:
+        return str(exc)
+    return ""
+
+
 def find_binary() -> str | None:
     override = os.environ.get("CAR_MEDIA_HUB_CHROMIUM")
     if override and os.path.exists(override):
@@ -277,6 +307,13 @@ class EmbeddedBrowser:
         self.title = ""
         self.downloads: dict[str, dict[str, Any]] = {}
         self._dl_names: dict[str, str] = {}  # guid -> safe file name of a download that was let through
+        self.unavailable = ""  # why the browser cannot run here at all (set by a start that found it out)
+        self._picture_wait = False  # a check "did the viewers get a picture?" is waiting
+        self._fetch = SafeFetcher()  # how the add-on looks into a feed link (replaced in tests)
+        self._intended = ""  # the real page of the feed item being opened (the redirector, if any, resolved); "" = no guard
+        self._seen_docs: dict[str, int] = {}  # page addresses loaded since the last click or address (a repeated one is a loop)
+        self._ad_retries = 0  # times an advertising page was replaced by the intended address since the last click or address
+        self._refused: tuple[str, str] | None = None  # (address, why) of the page the gate refused since the last click or address
 
     @property
     def cfg(self) -> Any:
@@ -314,6 +351,11 @@ class EmbeddedBrowser:
             self._gesture_until = time.monotonic() + DOWNLOAD_GESTURE_SECONDS  # a person did something: one download may follow
         self._nav_until = time.monotonic() + NAV_WINDOW
         self._gate_redirects = 0
+        self._refused = None
+        self._seen_docs = {}
+        self._ad_retries = 0
+        if gesture:  # a person clicked: where the page leads is the person's business from here on
+            self._intended = ""
 
     def _note_redirect(self, url: str) -> None:
         self._redirects += 1
@@ -327,9 +369,57 @@ class EmbeddedBrowser:
         await self._cmd("Page.stopLoading")
         await self._cmd("Page.navigate", {"url": "about:blank"})  # ends the scripts that keep redirecting
         await asyncio.sleep(1.0)
-        self._broadcast({"t": "notice", "message": f"Stopped after more than {MAX_REDIRECTS} redirects (at {url}). The site keeps "
-                                                     "sending the browser on; it may need a cookie, a captcha or a step that this "
-                                                     "browser cannot do. Open it in your own browser (the arrow next to the title)."})
+        self._broadcast({"t": "notice", "big": True, "open": self._intended,
+                         "message": f"Stopped after more than {MAX_REDIRECTS} redirects (at {url}). The site keeps "
+                                    "sending the browser on; it may need a cookie, a captcha or a step that this "
+                                    "browser cannot do. Open it in your own browser (the arrow next to the title)."})
+
+    async def _jump(self, url: str, why: str) -> None:
+        """Go straight to ``url`` (the real page) instead of the tracking / advertising address the page was sent to."""
+        log.info("browser: %s: going to %s", why, url)
+        self._nav_until = time.monotonic() + NAV_WINDOW  # this load is asked for by the add-on: no redirect
+        self._gate_redirects = 0
+        self._redirects = 0
+        self._commits = 0
+        try:
+            await self._cmd("Page.navigate", {"url": url})
+        except (BrowserError, asyncio.TimeoutError) as exc:
+            log.debug("browser: jump to %s failed: %s", url, exc)
+
+    def _ad_guard(self, url: str) -> str:
+        """What to do with a page address while a feed item is being opened: the address to go to instead ("" = let it
+        through). A redirector that names its target is replaced by it; an advertising or consent page by the intended page."""
+        if not self._intended or url == self._intended:
+            return ""
+        inner = unwrap_fully(url)
+        if inner != url:
+            try:
+                _guard_request_url(inner)
+                return inner
+            except BlockedURL:
+                pass
+        if (is_ad_url(url) or is_consent_url(url)) and self._ad_retries < 2:
+            return self._intended
+        return ""
+
+    def _after_commit(self, url: str) -> None:
+        """An advertising page was committed although a feed item's page was asked for: go to the intended address again
+        (twice at most), then say so."""
+        if not self._intended or url == self._intended or not (is_ad_url(url) or is_consent_url(url)):
+            return
+        if self._ad_retries < 2:
+            self._ad_retries += 1
+            self._spawn(self._jump(self._intended, "advertising page " + url[:200]))
+        else:
+            self._ad_refused(url)
+
+    def _ad_refused(self, url: str) -> None:
+        log.warning("browser: ended on an advertising page %s instead of %s", url, self._intended)
+        self._refused = (url, "it is an advertising or tracking page")
+        self._broadcast({"t": "notice", "big": True, "open": self._intended,
+                         "message": f"The link leads to an advertising page ({urlsplit(url).hostname or url}) and the real page "
+                                    f"({self._intended}) could not be reached from here. It may need a cookie, a captcha or a step "
+                                    "this browser cannot do. Open it in your own browser."})
 
     async def _gate(self, params: dict[str, Any]) -> None:
         """Fetch.requestPaused: let through the page that was asked for, refuse the ones the site sends the browser to."""
@@ -341,6 +431,21 @@ class EmbeddedBrowser:
             _guard_request_url(params.get("request", {}).get("url", ""))
         except BlockedURL as exc:  # file:, ftp:, chrome: ... or a private / local / Home Assistant address
             block, why = True, str(exc)
+        if not block and params.get("resourceType") == "Document" and main:
+            url = params.get("request", {}).get("url", "")
+            instead = self._ad_guard(url)
+            if instead:  # a tracker / advertising address on the way to the item's page: go to the real address directly
+                if instead == self._intended:
+                    self._ad_retries += 1
+                self._spawn(self._jump(instead, "advertising or tracking address " + url[:200]))
+                try:
+                    await self._cmd("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
+                except (BrowserError, asyncio.TimeoutError) as exc:
+                    log.debug("browser: gate %s failed: %s", request_id, exc)
+                return
+            self._seen_docs[url] = self._seen_docs.get(url, 0) + 1
+            if self._seen_docs[url] > SAME_PAGE_LIMIT and not self._nav_until > time.monotonic():  # the same page asked for again and again
+                block, why = True, "the site sends the browser round in a circle (redirect loop)"
         if not block and ALLOWED_REDIRECTS >= 0 and params.get("resourceType") == "Document" and main:
             counted = True
             if not params.get("redirectedRequestId") and time.monotonic() <= self._nav_until:
@@ -353,11 +458,14 @@ class EmbeddedBrowser:
             if block:
                 url = params.get("request", {}).get("url", "")
                 log.info("browser: request blocked to %s (%s)", url, why or "too many redirects")
+                if main:
+                    self._refused = (url, why or f"more than {ALLOWED_REDIRECTS} redirects after one click")
                 await self._cmd("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
-                if why:
-                    self._broadcast({"t": "notice", "message": f"Blocked (to {url}): {why}."})
+                if why:  # the page itself was refused: nothing is shown, so the reason takes its place; a frame is a small note
+                    self._broadcast({"t": "notice", "message": f"Blocked (to {url}): {why}.", "big": bool(main), "open": self._intended if main else ""})
                 else:
-                    self._broadcast({"t": "notice", "message": f"Redirect blocked (to {url}). Only {ALLOWED_REDIRECTS} redirect(s) per click are allowed in this browser."})
+                    self._broadcast({"t": "notice", "big": bool(main), "open": self._intended if main else "",
+                                     "message": f"Redirect blocked (to {url}): more than {ALLOWED_REDIRECTS} redirects after one click."})
             else:
                 await self._cmd("Fetch.continueRequest", {"requestId": request_id})
         except (BrowserError, asyncio.TimeoutError) as exc:
@@ -383,6 +491,36 @@ class EmbeddedBrowser:
         if self._casting:
             self._frame_seq += 1
             self._spawn(self._sharp(self._frame_seq))
+        elif self._viewers and self._alive():  # the screencast could not start while the page was being committed
+            self._spawn(self._cast(True))
+        self._expect_picture()
+
+    def _expect_picture(self) -> None:
+        """A viewer is there and a page is shown: a picture must arrive. Checked once after PICTURE_WAIT."""
+        if self._picture_wait or not self._viewers:
+            return
+        self._picture_wait = True
+        self._spawn(self._picture_check())
+
+    async def _picture_check(self) -> None:
+        """No picture reached the viewers (the screencast gave no frame and no still): take a screenshot; when even that
+        gives nothing the viewers are told, so nobody looks at an empty area without a word."""
+        try:
+            await asyncio.sleep(PICTURE_WAIT)
+        finally:
+            self._picture_wait = False
+        if not self._viewers or not self._alive() or self._latest is not None:
+            return
+        if self._loading:  # still waiting for the page: asked again when it is committed (or given up)
+            return
+        log.warning("browser: no picture of %s after %.0f s; taking a screenshot", self.url or "the page", PICTURE_WAIT)
+        await self._cast(True)
+        await self._shot()
+        if self._latest is None and self._viewers:
+            self._broadcast({"t": "notice", "big": True,
+                             "message": "The browser is running but gives no picture of the page. Press Reload (the round "
+                                        "arrow); if it stays empty, restart the add-on and look into its log (lines "
+                                        "starting with 'browser:')."})
 
     async def _cursor_at(self, x: float, y: float) -> None:
         """Ask the page which cursor it shows at this point and pass it to the viewers."""
@@ -429,6 +567,8 @@ class EmbeddedBrowser:
             return
         self._sharp_until = time.monotonic() + 0.5
         data = base64.b64decode(result.get("data", ""))
+        if not data:
+            return  # no picture is not a picture (the check in _picture_check then says so)
         size = _png_size(data)
         width, height, ratio = self._size
         ok = size is None or (abs(size[0] - width * ratio) <= 3 and abs(size[1] - height * ratio) <= 3)
@@ -481,9 +621,12 @@ class EmbeddedBrowser:
                     self._sandbox = False
                     await self._stop_locked()
                     await self._start_locked()
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, BrowserUnavailable):
+                    self.unavailable = str(exc)  # the Media page says so and opens the feed items in the person's own browser
                 await self._stop_locked()
                 raise
+            self.unavailable = ""
 
     @staticmethod
     def _prepare_folders(profile: Path, incoming_root: Path, ready: Path, ids: tuple[int, int] | None) -> Path:
@@ -515,16 +658,16 @@ class EmbeddedBrowser:
             raise BrowserError("the embedded browser is switched off (option browser_enabled)")
         binary = find_binary()
         if not binary:
-            raise BrowserError("Chromium was not found in this add-on image, although the image build installs it (Debian package 'chromium', see the Documentation: Chromium). The image is probably an old or incomplete build: update or rebuild the add-on, and check the build log for the apt-get step")
+            raise BrowserUnavailable(NO_CHROMIUM)
         try:
             self._ids = unprivileged_user()
         except RuntimeError as exc:  # root and no 'browser' user: never run Chromium as root
-            raise BrowserError(str(exc)) from None
+            raise BrowserUnavailable(str(exc)) from None
         ids = self._ids
         problem = chromium_version_problem(await read_chromium_version(binary, ids))
         if problem:
             log.warning("browser: REFUSING TO START: %s", problem)
-            raise BrowserError(problem)
+            raise BrowserUnavailable(problem)
         profile = Path(self.cfg.browser_profile_dir)
         ready = Path(self.cfg.browser_ready_dir)
         if self._sandbox is None:
@@ -536,7 +679,7 @@ class EmbeddedBrowser:
                         "ON: Chromium runs WITHOUT it. A compromised page then has the add-on's network access (Home "
                         "Assistant, other add-ons, your LAN); the filtering proxy does not contain it")
         else:
-            raise BrowserError(
+            raise BrowserUnavailable(
                 "the Chromium sandbox cannot work in this container (no user namespaces), so the browser is not started. "
                 "Only if you accept that a malicious page could then reach your network, set browser_allow_unsandboxed (see the Documentation)")
         await asyncio.to_thread(kill_user_processes, ids)  # leftovers of a run that was killed
@@ -588,7 +731,13 @@ class EmbeddedBrowser:
         endpoint = ""
         while time.monotonic() < deadline:
             if self._proc.returncode is not None:
-                raise BrowserError(f"Chromium exited at start (code {self._proc.returncode})")
+                problem = f"Chromium exited at start (code {self._proc.returncode})"
+                foreign = await asyncio.to_thread(foreign_profile_entry, profile, ids)
+                if foreign:  # Chromium cannot use a profile another user wrote into, and "Try again" never helps then
+                    problem += (f": '{foreign[0]}' in its profile {profile} belongs to another user (uid {foreign[1]}), so "
+                                "Chromium cannot use the profile. Stop the add-on, delete that folder (the logins saved in "
+                                "the embedded browser are lost) and start it again")
+                raise BrowserError(problem)
             text = await asyncio.to_thread(read_small_file, port_file)  # as root, from a browser-owned folder: no links
             lines = (text or "").split("\n")
             if len(lines) >= 2 and lines[0].strip().isdigit() and re.fullmatch(r"/devtools/browser/[0-9A-Za-z-]{8,64}", lines[1].strip()):
@@ -759,6 +908,7 @@ class EmbeddedBrowser:
                 self._commits += 1
                 if self._commits > 1:  # a page that was not asked for: sent on by a script or a refresh
                     self._note_redirect(frame.get("url", ""))
+                self._after_commit(frame.get("url", ""))
                 self._end_loading()  # the new page is committed
         elif method == "Fetch.requestPaused":
             if session == self._session:
@@ -1016,30 +1166,65 @@ class EmbeddedBrowser:
             return
         self._size = size
         async with self._cast_lock:
-            if self._casting:
-                await self._cmd("Page.stopScreencast")
-            await self._cmd("Emulation.setDeviceMetricsOverride", self._metrics())
-            if self._casting:
-                await self._cmd("Page.startScreencast", self._screencast())
+            was_casting = self._casting
+            if was_casting:
+                self._casting = False  # stopped now; a failure below must not leave "casting" set without a screencast
+                try:
+                    await self._cmd("Page.stopScreencast")
+                except (BrowserError, asyncio.TimeoutError) as exc:
+                    log.debug("browser: screencast stop failed: %s", exc)
+            await self._page_cmd_retrying("Emulation.setDeviceMetricsOverride", self._metrics())
+            if was_casting or self._viewers:
+                await self._start_cast_locked()
+
+    async def _page_cmd_retrying(self, method: str, params: dict[str, Any]) -> bool:
+        """A page command that Chromium refuses for a moment while a page is being committed (a click on a feed item
+        opens the viewer and loads the item's page at the same time): asked again a few times. Returns whether it worked."""
+        problem: Exception | None = None
+        for attempt in range(CAST_TRIES):
+            if attempt:
+                await asyncio.sleep(CAST_RETRY_SECONDS)
+            try:
+                await self._cmd(method, params)
+                return True
+            except asyncio.TimeoutError:
+                # no answer at all is not the short refusal of a page being committed: asking a browser that hangs
+                # again and again would hold the viewer (and the screencast lock) for minutes
+                log.warning("browser: %s got no answer in time", method)
+                return False
+            except BrowserError as exc:
+                if not self._cdp:  # the browser is gone: there is nobody to ask again
+                    return False
+                problem = exc
+                log.debug("browser: %s refused (%s), try %d of %d", method, exc, attempt + 1, CAST_TRIES)
+        log.warning("browser: %s failed %d times: %s", method, CAST_TRIES, problem or "no answer")
+        return False
+
+    async def _start_cast_locked(self) -> None:
+        """Start the screencast (the caller holds the lock). Without it no picture ever reaches the viewer, so a refusal
+        is never final: it is asked again here, and once more when the page is committed (see _end_loading)."""
+        if self._casting:
+            return
+        if await self._page_cmd_retrying("Page.startScreencast", self._screencast()):
+            self._casting = True
+            self._frame_seq += 1
+            self._spawn(self._sharp(self._frame_seq))  # a page that does not change would show nothing otherwise
 
     async def _cast(self, on: bool) -> None:
         """Frames are rendered and encoded only while somebody looks: a hidden page leaves the CPU to the downloads."""
         async with self._cast_lock:
             if not self._alive() or on == self._casting:
                 return
+            if on:
+                await self._start_cast_locked()
+                return
             try:
-                if on:
-                    await self._cmd("Page.startScreencast", self._screencast())
-                    self._casting = True
-                    self._frame_seq += 1
-                    self._spawn(self._sharp(self._frame_seq))  # a page that does not change would show nothing otherwise
-                else:
-                    await self._cmd("Page.stopScreencast")
-                    self._casting = False
-                    if self._sharp_timer:
-                        self._sharp_timer.cancel()
+                await self._cmd("Page.stopScreencast")
             except (BrowserError, asyncio.TimeoutError) as exc:
-                log.debug("browser: screencast %s failed: %s", "start" if on else "stop", exc)
+                log.debug("browser: screencast stop failed: %s", exc)
+            self._casting = False
+            if self._sharp_timer:
+                self._sharp_timer.cancel()
 
     async def navigate(self, url: str, gesture: bool = True) -> None:
         url = url.strip()
@@ -1048,7 +1233,7 @@ class EmbeddedBrowser:
         try:
             check_navigation_url(url)  # http(s) only, no private / local / internal host
         except BlockedURL as exc:
-            raise BrowserError(f"{exc}") from None
+            raise BrowserError(f"{url[:300]} is not opened: {exc}") from None
         log.info("browser: opening %s", url)
         self._user_action(gesture)
         try:
@@ -1056,9 +1241,54 @@ class EmbeddedBrowser:
             await self._cmd("Network.clearBrowserCache")
         except (BrowserError, asyncio.TimeoutError):
             pass
-        result = await self._cmd("Page.navigate", {"url": url})
-        if result.get("errorText"):
-            raise BrowserError(f"could not open {url}: {result['errorText']}")
+        try:
+            result = await self._cmd("Page.navigate", {"url": url})
+        except asyncio.TimeoutError:
+            raise BrowserError(f"{url} did not answer in time") from None
+        error = str(result.get("errorText") or "")
+        if error:
+            raise BrowserError(f"could not open {url}: {self._explain(url, error)}")
+
+    def _explain(self, url: str, error: str) -> str:
+        """Chromium's error text for a page that was not loaded, with the reason when the add-on itself refused it."""
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        blocked = self._proxy.blocked_hosts.get(host) if self._proxy and host else None
+        if blocked:
+            return f"blocked by the add-on's network filter ({blocked})"
+        if error == "net::ERR_BLOCKED_BY_CLIENT" and self._refused:
+            return f"blocked (to {self._refused[0]}): {self._refused[1]}"
+        if error == "net::ERR_ABORTED":
+            return "it is not a page (a file download, or the load was stopped); files are only taken after a click inside this browser"
+        return error
+
+    async def resolve_item_url(self, url: str) -> str:
+        """The real page of a feed link: a tracker / advertising redirector is followed by the add-on itself (a safe fetch,
+        no Chromium) and replaced by the page it leads to. The result is remembered as the intended page: when the browser
+        still ends on an advertising page it is sent there again. A link that cannot be resolved is opened as it is."""
+        try:
+            check_navigation_url(url if "://" in url else "https://" + url)
+        except BlockedURL:
+            self._intended = ""
+            return url  # navigate() says why it is not opened
+        try:
+            res: Resolution = await resolve_link(url if "://" in url else "https://" + url, self._fetch)
+        except Exception as exc:  # noqa: BLE001 - the link itself is the fallback
+            log.warning("browser: could not look into %s: %s", url, exc)
+            self._intended = unwrap_fully(url)
+            return self._intended
+        if res.changed:
+            log.info("browser: feed link %s leads to %s (%d step(s))%s", url, res.url, len(res.chain), f"; {res.reason}" if res.reason else "")
+        elif res.reason:
+            log.info("browser: feed link %s: %s", url, res.reason)
+        if res.ad:  # nothing but advertising / tracking / consent pages could be found: say so instead of opening one
+            self._intended = ""
+            raise BrowserError(f"The link leads to an advertising or tracking page ({urlsplit(res.url).hostname or res.url}) and the "
+                               f"real page could not be found{': ' + res.reason if res.reason else ''}. Open it in your own browser.")
+        self._intended = res.url
+        return res.url
 
     async def open_item(self, source: str, item_id: str, url: str, nonce: str = "") -> bool:
         """The viewer page was opened for a feed item; go to its page. Only a reconnect of the same viewer page (same
@@ -1078,9 +1308,12 @@ class EmbeddedBrowser:
             return False
         self._begin_loading()
         try:
-            await self.navigate(url, gesture=False)  # the page of a feed item is not a click on a download
+            target = await self.resolve_item_url(url)
+            await self.navigate(target, gesture=False)  # the page of a feed item is not a click on a download
         except BaseException:
+            self._intended = ""
             self._end_loading()
+            self._requested = None  # nothing was opened: the same viewer page coming back (reload, Back) asks and is told again
             raise
         return True
 
@@ -1183,36 +1416,46 @@ class EmbeddedBrowser:
         viewer = _Viewer()
         try:
             await self.ensure_started()
-        except (BrowserError, OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:
-            log.warning("browser: %s", exc)
-            await ws.send_str(json.dumps({"t": "error", "message": str(exc) or type(exc).__name__}))
-            await ws.close()
+        except Exception as exc:  # noqa: BLE001 - whatever stops the start is shown in the viewer, never an empty page
+            if isinstance(exc, (BrowserError, OSError, asyncio.TimeoutError, aiohttp.ClientError)):
+                log.warning("browser: %s", exc)
+            else:
+                log.exception("browser: could not start")
+            try:
+                await ws.send_str(json.dumps({"t": "error", "message": str(exc) or type(exc).__name__,
+                                              "permanent": isinstance(exc, BrowserUnavailable)}))
+                await ws.close()
+            except (ConnectionError, RuntimeError):
+                pass  # the viewer left while the browser was starting
             return ws
         self._viewers.add(viewer)
         self._idle_since = time.time()
         viewer.push_text(json.dumps(self._status()))
-        q = request.query
-        try:
-            await self.open_item(q.get("src", ""), q.get("item", ""), q.get("url", ""), q.get("n", ""))
-        except (BrowserError, asyncio.TimeoutError) as exc:
-            log.warning("browser: %s", exc)
-            viewer.push_text(json.dumps({"t": "notice", "message": str(exc) or type(exc).__name__}))
-        if self._loading:
-            viewer.push_text(json.dumps({"t": "loading"}))
-        else:
-            viewer.push_text(json.dumps({"t": "loaded"}))
-            if self._latest:
-                viewer.push_frame(self._latest)
-        await self._cast(True)
+        # the pump runs from here on: what is said below (the state, a refused item, "no picture") reaches the viewer
+        # at once, also while Chromium is slow to answer the page load or the start of the screencast
         pump = asyncio.ensure_future(_pump(ws, viewer))
         try:
+            q = request.query
+            try:
+                await self.open_item(q.get("src", ""), q.get("item", ""), q.get("url", ""), q.get("n", ""))
+            except (BrowserError, asyncio.TimeoutError) as exc:  # the item's page was refused or did not load: say so in its place
+                log.warning("browser: %s", exc)
+                viewer.push_text(json.dumps({"t": "notice", "big": True, "message": str(exc) or "the browser did not answer in time"}))
+            if self._loading:
+                viewer.push_text(json.dumps({"t": "loading"}))
+            else:
+                viewer.push_text(json.dumps({"t": "loaded"}))
+                if self._latest:
+                    viewer.push_frame(self._latest)
+            self._expect_picture()
+            await self._cast(True)
             async for msg in ws:
                 if msg.type != aiohttp.WSMsgType.TEXT:
                     continue
                 try:
                     await self.handle(json.loads(msg.data))
                 except (BrowserError, ValueError, TypeError, asyncio.TimeoutError) as exc:
-                    viewer.push_text(json.dumps({"t": "notice", "message": str(exc) or type(exc).__name__}))
+                    viewer.push_text(json.dumps({"t": "notice", "message": str(exc) or "the browser did not answer in time"}))
         finally:
             pump.cancel()
             self._viewers.discard(viewer)
@@ -1253,10 +1496,18 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 #kbd{position:fixed;left:-1000px;top:0;width:10px;height:10px;opacity:0}
 #loading{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#fff;color:#222;z-index:3}
 #loading[hidden]{display:none}
+/* what cannot be shown is said in the middle of the page, in place of the picture: never an empty area */
+#fail{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overflow:auto;background:#fff;color:#222;z-index:5}
+#fail[hidden]{display:none}
+#failbox{max-width:680px;border:1px solid #c0392b;border-left-width:6px;border-radius:6px;padding:16px 20px;background:#fff8f6}
+#failbox h2{margin:0 0 8px;font-size:18px;color:#a52a1a}
+#failtext{margin:0 0 14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+#failbox a,#failbox button{display:inline-block;margin:0 10px 6px 0;color:#0b57d0;background:#fff;border:1px solid #9ab;border-radius:4px;padding:6px 12px;font:inherit;cursor:pointer;text-decoration:none}
+#failbox [hidden]{display:none}
 .spin{width:38px;height:38px;border:4px solid #ddd;border-top-color:#111;border-radius:50%;animation:spin 0.9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 #over{position:absolute;left:0;right:0;bottom:0;z-index:4}
-#msg{padding:8px 12px;background:rgba(32,33,36,.94);color:#ffb4a8}
+#msg{padding:8px 12px;background:rgba(32,33,36,.94);color:#ffb4a8;cursor:pointer}
 #msg[hidden],#dl:empty{display:none}
 #dl{max-height:20vh;overflow:auto;padding:4px 10px;font-size:13px;background:rgba(32,33,36,.92)}
 #dl::-webkit-scrollbar{width:8px}#dl::-webkit-scrollbar-button{display:none}#dl::-webkit-scrollbar-thumb{background:#666;border-radius:4px}
@@ -1268,7 +1519,9 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 <input id="url" placeholder="https://" autocomplete="off" spellcheck="false">
 <button id="go">Go</button>
 </div>
-<div id="stage"><canvas id="screen" width="1280" height="800" tabindex="0"></canvas><div id="loading"><div class="spin"></div><div>Loading&hellip;</div></div></div>
+<div id="stage"><canvas id="screen" width="1280" height="800" tabindex="0"></canvas><div id="loading"><div class="spin"></div><div>Loading&hellip;</div></div>
+<div id="fail" hidden><div id="failbox" role="alert"><h2 id="failtitle"></h2><p id="failtext"></p>
+<a id="failopen" target="_blank" rel="noopener noreferrer nofollow" hidden>Open the page in your own browser</a><button id="failretry" hidden>Try again</button><a id="failback" href="./">Back to Media</a><button id="failclose" hidden>Close this message</button></div></div></div>
 <textarea id="kbd" autocomplete="off" autocapitalize="off"></textarea>
 <div id="over"><div id="msg" hidden></div><div id="dl"></div></div>
 <script>
@@ -1282,7 +1535,31 @@ var loadingBox = document.getElementById('loading'), waitFrame = false;
 function hideLoading(){ loadingBox.hidden = true; waitFrame = false; }
 var msg = document.getElementById('msg'), dl = document.getElementById('dl');
 var ws = null, closed = false, retryMs = 2000;
-function show(text){ msg.textContent = text; msg.hidden = !text; }
+var msgTimer = null;
+/* a small note below the picture; it stays until it is clicked, a new page is asked for, or (unless keep) 20 s passed */
+function show(text, keep){
+  clearTimeout(msgTimer); msg.textContent = text; msg.hidden = !text;
+  if (text && !keep) msgTimer = setTimeout(function(){ show(''); }, 20000);
+}
+msg.addEventListener('click', function(){ show(''); });
+/* the address the viewer was opened for (a feed item), only http(s): offered as a way out when the browser cannot show it */
+var ownUrl = (function(){
+  try { var p = new URL(q.get('url') || ''); return (p.protocol === 'http:' || p.protocol === 'https:') ? p.href : ''; } catch (e) { return ''; }
+})();
+var failBox = document.getElementById('fail'), failOpen = document.getElementById('failopen');
+var failRetry = document.getElementById('failretry'), failClose = document.getElementById('failclose');
+/* the message in place of the picture. retry: a button that loads the viewer again; canClose: the picture behind may be looked at */
+function fail(title, text, retry, canClose){
+  hideLoading();
+  document.getElementById('failtitle').textContent = title;
+  document.getElementById('failtext').textContent = text;
+  failOpen.hidden = !ownUrl; if (ownUrl) failOpen.href = ownUrl;
+  failRetry.hidden = !retry; failClose.hidden = !canClose;
+  failBox.hidden = false;
+}
+function unfail(){ failBox.hidden = true; }
+failRetry.addEventListener('click', function(){ location.reload(); });
+failClose.addEventListener('click', unfail);
 function send(o){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function measure(){ /* the page fills the free area of the window at the screen's pixel density: sharp, nothing cut off */
   var sw = Math.max(320, Math.floor(stage.clientWidth)), sh = Math.max(240, Math.floor(stage.clientHeight));
@@ -1294,55 +1571,83 @@ function measure(){ /* the page fills the free area of the window at the screen'
 }
 /* "Media" steps back in the history when the Media page is where we came from: a plain link would add one more entry
    (Media, Viewer, Media) and Home Assistant's Back button would then return to this viewer instead of the HA page before */
-document.getElementById('back').addEventListener('click', function(e){
+function goBack(e){
   var cameFromReview = false;
   try { cameFromReview = history.length > 1 && !!document.referrer && new URL(document.referrer).origin === location.origin; } catch (err) {}
   if (cameFromReview){ e.preventDefault(); history.back(); }
   else { e.preventDefault(); location.replace('./'); }
-});
+}
+document.getElementById('back').addEventListener('click', goBack);
+document.getElementById('failback').addEventListener('click', goBack);
 function announce(){ send({t: 'resize', w: W, h: H, dpr: DPR}); }
 var resizeTimer = null;
 function onResize(){ if (measure()){ clearTimeout(resizeTimer); resizeTimer = setTimeout(announce, 150); } }
 if (window.ResizeObserver) new ResizeObserver(onResize).observe(stage); else window.addEventListener('resize', onResize);
+var silentCloses = 0; /* connections in a row that closed without a single message of the add-on */
 function connect(){
   var u = new URL('viewer/ws' + location.search, location.href);
   u.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  var heard = false;
   ws = new WebSocket(u.href);
   ws.binaryType = 'blob';
   ws.onopen = function(){ retryMs = 2000; measure(); announce(); };
   ws.onmessage = function(e){
+    if (!heard){ heard = true; if (silentCloses >= 3) unfail(); silentCloses = 0; }
     if (typeof e.data !== 'string'){
       draw(e.data);
       return;
     }
     var m = JSON.parse(e.data);
     if (m.t === 'cursor'){ canvas.style.cursor = m.c; }
-    else if (m.t === 'loading'){ loadingBox.hidden = false; waitFrame = false; }
+    else if (m.t === 'loading'){ loadingBox.hidden = false; waitFrame = false; unfail(); show(''); }
     else if (m.t === 'loaded'){ waitFrame = true; setTimeout(hideLoading, 2500); }
     else if (m.t === 'state'){
       if (document.activeElement !== url) url.value = m.url || '';
       document.title = m.title || 'Browser';
-      renderDownloads(m.downloads || []); show('');
+      renderDownloads(m.downloads || []); /* a note that is shown stays: the state changes all the time */
     } else if (m.t === 'error'){
-      closed = true; loadingBox.hidden = true; show('Could not start the browser: ' + m.message + (q.get('url') ? '  Open the page in your own browser instead: ' + q.get('url') : ''));
-    } else if (m.t === 'notice'){ show(m.message); }
-    else if (m.t === 'closed'){ closed = true; show('The browser was closed. Open an item again from the Media page.'); }
+      closed = true;
+      fail('The embedded browser could not start', m.message + (m.permanent ? '' : '\n\nThis may pass: try again in a moment.'), !m.permanent, false);
+    } else if (m.t === 'notice'){
+      if (m.open){ try { var o = new URL(m.open); if (o.protocol === 'http:' || o.protocol === 'https:') ownUrl = o.href; } catch (e) {} }
+      if (m.big) fail('The browser could not show this page', m.message, false, true); else show(m.message);
+    } else if (m.t === 'closed'){
+      closed = true;
+      fail('The browser was closed', 'It stops after a while without a viewer, at its session limit and with the add-on. "Try again" starts it and opens the page again.', true, false);
+    }
   };
   /* a close can follow a 401 of Home Assistant's ingress layer (the handshake is refused, the page only sees code 1006):
      ask once with a plain request; after a 401 the banner is shown and no new connection is tried */
   ws.onclose = function(){
     if (closed || window.cmhSession.dead) return;
+    if (!heard && ++silentCloses === 3){
+      fail('No connection to the add-on', 'This page loaded, but its live connection (a WebSocket) to the add-on closes before anything arrives, so there is no picture. The add-on may be restarting; a proxy in front of Home Assistant must pass WebSockets. The connection is tried again by itself.', true, false);
+    }
     window.cmhSession.probe('api/browser/downloads').then(function(ok){
       if (!ok || closed) return;
       setTimeout(connect, retryMs); retryMs = Math.min(15000, retryMs * 2);
     });
   };
 }
-var decoding = false, queued = null;
+var decoding = false, queued = null, badFrames = 0;
+function paintImage(blob){ /* the way for browsers without createImageBitmap (or when it refuses the picture) */
+  return new Promise(function(resolve, reject){
+    var im = new Image(), src = URL.createObjectURL(blob);
+    im.onload = function(){ ctx.drawImage(im, 0, 0, canvas.width, canvas.height); URL.revokeObjectURL(src); resolve(); };
+    im.onerror = function(){ URL.revokeObjectURL(src); reject(new Error('the picture could not be decoded')); };
+    im.src = src;
+  });
+}
+function paint(blob){
+  if (!window.createImageBitmap) return paintImage(blob);
+  return createImageBitmap(blob).then(function(b){ ctx.drawImage(b, 0, 0, canvas.width, canvas.height); if (b.close) b.close(); }, function(){ return paintImage(blob); });
+}
 function draw(blob){ /* one frame at a time: a frame that arrives while one is decoded replaces the one waiting */
   if (decoding){ queued = blob; return; }
   decoding = true;
-  createImageBitmap(blob).then(function(b){ ctx.drawImage(b, 0, 0, canvas.width, canvas.height); b.close(); if (waitFrame) hideLoading(); }).catch(function(){}).then(function(){
+  paint(blob).then(function(){ badFrames = 0; if (waitFrame) hideLoading(); }, function(){
+    if (++badFrames === 5) fail('The picture cannot be shown', 'The browser of the add-on is running and sends pictures, but this browser could not decode any of them.', true, false);
+  }).then(function(){
     decoding = false;
     if (queued){ var next = queued; queued = null; draw(next); }
   });
@@ -1456,6 +1761,10 @@ def register_browser_pages(app: web.Application, controller: Any) -> EmbeddedBro
         return None
     browser = EmbeddedBrowser(controller)
     app[BROWSER_KEY] = browser
+    problem = unavailable_reason(controller.cfg)
+    if problem:
+        log.warning("browser: browser_enabled is on, but the browser cannot run: %s. The feed items open in your own "
+                    "browser until then", problem)
 
     async def page(request: web.Request) -> web.Response:
         return web.Response(text=_PAGE, content_type="text/html", headers={"Cache-Control": "no-store"})

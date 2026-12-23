@@ -377,8 +377,8 @@ class RemoteSource(Source):
             log.debug("%s %s: no matching files", self.name, rid)
             stats["unchanged"] += 1
             return None
-        # The signature is the 0.1 one (over every selected file, hidden entries included), so the
-        # sig:<id> values stored by 0.1 stay valid and an unchanged item is not downloaded again.
+        # The signature covers every selected file, hidden entries included. Changing what goes into it
+        # would make every stored sig:<id> value differ, and every item would be downloaded again.
         wanted_files.sort(key=lambda f: f.name)
         lines = [f"{f.name}:{f.checksum or ''}:{max(0, f.size or 0)}" for f in wanted_files]
         signature = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()

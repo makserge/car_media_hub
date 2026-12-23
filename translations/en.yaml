@@ -92,12 +92,30 @@ configuration:
   region_import_max_hours:
     name: Time limit of a region import (hours)
     description: One import from a URL is stopped after this many hours (the partial download is kept and resumes). 0 means no limit. Default 6.
-  region_transfer_gzip:
-    name: Compressed region downloads
-    description: Keep a gzip copy of every routing.tar and places.sqlite (routing.tar.gz, places.sqlite.gz next to the file, built in the background after the file is hashed) and offer it in the catalogue, so a current car app downloads far fewer bytes and unpacks the file itself. The installed file is the same. Needs about 30-50 % of those files in extra disk space. Older car apps keep downloading the plain file. Off deletes the copies. Default on.
+  region_store_compressed:
+    name: Store regions compressed
+    description: Store routing.tar and places.sqlite on the share only as gzip (routing.tar.gz, places.sqlite.gz in the region folder, described by files.json; split into 2 GiB parts when a stored file would pass 4 GiB, so the folder also fits a FAT32 USB stick). Maps are stored as they are (their tiles are compressed already). A file that gzip would not shrink below 95 % is stored as it is. The car app downloads the gzip stream and unpacks it itself. Plain files exist only briefly while a file is uploaded, imported or converted. An existing plain file is converted once at the start. Off means files are described but not compressed. Default on.
+  region_plain_on_demand:
+    name: Plain files for older car apps
+    description: An older car app asks for the plain routing.tar or places.sqlite. On means the add-on unpacks the stored file once into a temporary plain copy (outside the regions folder) and serves it; the app waits (it is told to retry). Off means such an app gets a clean error asking for an update. Default on.
+  region_plain_ttl_min:
+    name: Plain copy lifetime (minutes)
+    description: A plain copy made for an older car app is deleted this many minutes after the last request, when the file is replaced or deleted, and at every add-on start. Default 60.
+  region_plain_cache_gb:
+    name: Plain copy cache size (GB)
+    description: Upper limit of all temporary plain copies together; the oldest are deleted first. A file larger than this is not unpacked. Default 12.
   charger_refresh_days:
     name: Charger database refresh (days)
     description: The add-on downloads the Bundesnetzagentur charging station register itself and builds the charger database for the car app this often (1-365 days; the car app then pulls it weekly). 0 turns the automatic refresh off (the button on the Regions page still works). Needs internet access. Default 7.
+  vehicle_export_enabled:
+    name: Accept vehicle values from the car app
+    description: Store the vehicle signals (state of charge, power, 12 V, temperatures ...) that the car app sends to POST /api/vehicle/samples (needs sync_enabled), publish them as sensor.car_media_hub_vehicle_* and show them on the Vehicle page. Default on.
+  vehicle_raw_days:
+    name: Keep raw vehicle samples (days)
+    description: Raw vehicle samples older than this are deleted every day; hourly minimum, mean and maximum are kept without limit. 7-3650, default 90.
+  vehicle_statistics_import:
+    name: Import vehicle history into Home Assistant statistics
+    description: Hourly, import the stored vehicle history with its original time stamps as long-term statistics (ids car_media_hub:vehicle_*) so statistics-graph cards show back-filled data. Needs a Home Assistant version that accepts recorder/import_statistics from add-ons; if it is refused the add-on says so in its log and stops trying until its next start. Default off.
   charger_source_url:
     name: Charger register CSV address (optional)
     description: Direct http(s) address of the Ladesaeulenregister CSV. Leave empty to find the newest CSV on the Bundesnetzagentur page automatically. Set it only when the automatic search reports that the page changed.

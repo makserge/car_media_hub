@@ -79,12 +79,40 @@ CREATE TABLE IF NOT EXISTS trip_samples (
     lon REAL,
     PRIMARY KEY (trip_id, t_ts)
 );
+CREATE TABLE IF NOT EXISTS vehicle_samples (
+    vehicle TEXT NOT NULL,
+    t_ts REAL NOT NULL,
+    k TEXT NOT NULL,
+    v REAL NOT NULL,
+    PRIMARY KEY (vehicle, t_ts, k)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_vehicle_samples_k ON vehicle_samples(vehicle, k, t_ts);
+CREATE TABLE IF NOT EXISTS vehicle_hourly (
+    vehicle TEXT NOT NULL,
+    k TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    mean REAL NOT NULL,
+    min REAL NOT NULL,
+    max REAL NOT NULL,
+    first REAL NOT NULL,
+    last REAL NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY (vehicle, k, hour_ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_vehicle_hourly_updated ON vehicle_hourly(updated);
 """
+
+# columns added after 0.0.10: (table, column, definition)
+_NEW_COLUMNS = (
+    ("trips", "end_estimated", "INTEGER"),
+    ("trips", "end_age_s", "INTEGER"),
+)
 
 TRIP_FIELDS = (
     "id", "started_at", "ended_at", "start_lat", "start_lon", "end_lat", "end_lon", "distance_m",
     "duration_s", "energy_kwh", "soc_start", "soc_end", "avg_consumption_kwh_per_100km", "ext_temp_c",
-    "shape", "source", "vehicle",
+    "shape", "source", "vehicle", "end_estimated", "end_age_s",
 )
 SAMPLE_FIELDS = ("t", "soc", "power_kw", "speed_kmh", "lat", "lon")
 
@@ -127,6 +155,10 @@ class Database:
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        for table, column, definition in _NEW_COLUMNS:
+            have = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in have:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -229,6 +261,20 @@ class Database:
             )
         return cur.rowcount
 
+    def delete_unowned_tracks_under(self, relpath: str) -> int:
+        """Forget the tracks under ``relpath`` (as :meth:`delete_tracks_under`) that belong to no release: their
+        ``release_id`` names no row of ``releases`` (the tracks the library index found), so their relpath is relative
+        to the library. Returns the number of tracks forgotten."""
+        relpath = replace_surrogates(relpath).strip("/")
+        prefix = relpath + "/"
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM tracks WHERE release_id NOT IN (SELECT id FROM releases) "
+                "AND (relpath = ? OR substr(relpath, 1, ?) = ?)",
+                (relpath, len(prefix), prefix),
+            )
+        return cur.rowcount
+
     def forget_source_hash(self, id: str) -> None:
         """Give a release a placeholder source hash, so the same source can be imported again."""
         with self._conn:
@@ -276,12 +322,20 @@ class Database:
 
     # ------------------------------------------------------------------ trips (car app uploads)
     def upsert_trip(self, trip: dict[str, Any], started_ts: float, ended_ts: float) -> bool:
-        """Insert or replace one validated trip by id; True when it was new, False when it replaced one."""
+        """Insert or replace one validated trip by id; True when it was new, False when it replaced one.
+
+        A replacement without ``shape`` keeps the stored track: the car app sends a trip without its track while the user has the
+        track switched off and the same trip again with it later.
+        """
         now = time.time()
         existed = self._conn.execute("SELECT 1 FROM trips WHERE id = ?", (trip["id"],)).fetchone() is not None
         cols = ", ".join(TRIP_FIELDS)
         marks = ", ".join("?" * len(TRIP_FIELDS))
-        updates = ", ".join(f"{c} = excluded.{c}" for c in TRIP_FIELDS if c != "id")
+        # a re-send without a track never erases the stored one (and a later re-send with the track fills it in)
+        updates = ", ".join(
+            "shape = COALESCE(NULLIF(excluded.shape, ''), trips.shape)" if c == "shape" else f"{c} = excluded.{c}"
+            for c in TRIP_FIELDS if c != "id"
+        )
         with self._conn:
             self._conn.execute(
                 f"INSERT INTO trips ({cols}, started_ts, ended_ts, created_at, updated_at) "
@@ -399,3 +453,119 @@ class Database:
             f"SELECT {', '.join(TRIP_FIELDS)} FROM trips ORDER BY ended_ts DESC, id LIMIT 1"
         ).fetchone()
         return dict(zip(TRIP_FIELDS, row)) if row else None
+
+    # ------------------------------------------------------------------ vehicle samples (car app uploads)
+    def add_vehicle_rows(self, vehicle: str, rows: list[tuple[float, dict[str, float]]]) -> tuple[int, int]:
+        """Store ``(t_ts, {key: value})`` rows idempotently by (vehicle, t_ts, key).
+
+        Returns ``(stored, updated)``: a row with at least one new key counts as stored, a row whose keys all
+        existed already (value replaced) as updated. The hourly aggregates of every touched hour are recomputed.
+        """
+        stored = updated = 0
+        hours: set[tuple[str, int]] = set()
+        with self._conn:
+            for t_ts, values in rows:
+                have = {r[0] for r in self._conn.execute(
+                    "SELECT k FROM vehicle_samples WHERE vehicle = ? AND t_ts = ?", (vehicle, t_ts))}
+                if all(k in have for k in values):
+                    updated += 1
+                else:
+                    stored += 1
+                self._conn.executemany(
+                    "INSERT INTO vehicle_samples (vehicle, t_ts, k, v) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(vehicle, t_ts, k) DO UPDATE SET v = excluded.v",
+                    [(vehicle, t_ts, k, v) for k, v in values.items()],
+                )
+                hour = int(t_ts // 3600) * 3600
+                hours.update((k, hour) for k in values)
+            now = time.time()
+            for k, hour in hours:
+                self._recompute_hour(vehicle, k, hour, now)
+        return stored, updated
+
+    def _recompute_hour(self, vehicle: str, k: str, hour: int, now: float) -> None:
+        args = (vehicle, k, hour, hour + 3600)
+        agg = self._conn.execute(
+            "SELECT COUNT(*), AVG(v), MIN(v), MAX(v) FROM vehicle_samples "
+            "WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts < ?", args).fetchone()
+        if not agg[0]:
+            return
+        first = self._conn.execute(
+            "SELECT v FROM vehicle_samples WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts < ? "
+            "ORDER BY t_ts LIMIT 1", args).fetchone()[0]
+        last = self._conn.execute(
+            "SELECT v FROM vehicle_samples WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts < ? "
+            "ORDER BY t_ts DESC LIMIT 1", args).fetchone()[0]
+        self._conn.execute(
+            "INSERT OR REPLACE INTO vehicle_hourly (vehicle, k, hour_ts, n, mean, min, max, first, last, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (vehicle, k, hour, agg[0], agg[1], agg[2], agg[3], first, last, now))
+
+    def count_vehicle_samples(self, vehicle: str | None = None) -> int:
+        if vehicle is None:
+            return int(self._conn.execute("SELECT COUNT(*) FROM vehicle_samples").fetchone()[0])
+        return int(self._conn.execute("SELECT COUNT(*) FROM vehicle_samples WHERE vehicle = ?", (vehicle,)).fetchone()[0])
+
+    def vehicles(self) -> list[str]:
+        """Vehicles that have data, oldest first."""
+        rows = self._conn.execute(
+            "SELECT vehicle, MIN(hour_ts) AS first_seen FROM vehicle_hourly GROUP BY vehicle ORDER BY first_seen, vehicle")
+        return [r[0] for r in rows]
+
+    def vehicle_keys(self, vehicle: str) -> list[str]:
+        return [r[0] for r in self._conn.execute(
+            "SELECT DISTINCT k FROM vehicle_hourly WHERE vehicle = ? ORDER BY k", (vehicle,))]
+
+    def latest_vehicle_values(self, vehicle: str) -> dict[str, tuple[float, float]]:
+        """``{key: (t_ts, value)}`` of the newest sample of every key."""
+        out: dict[str, tuple[float, float]] = {}
+        for k in self.vehicle_keys(vehicle):
+            row = self._conn.execute(
+                "SELECT t_ts, v FROM vehicle_samples WHERE vehicle = ? AND k = ? ORDER BY t_ts DESC LIMIT 1",
+                (vehicle, k)).fetchone()
+            if row:
+                out[k] = (row[0], row[1])
+        return out
+
+    def vehicle_series(self, vehicle: str, k: str, since_ts: float, until_ts: float,
+                       step_s: int = 0, limit: int = 20000) -> list[tuple[float, float]]:
+        """``[(t_ts, value)]`` of one key in ``[since_ts, until_ts]``; ``step_s`` > 0 averages into buckets."""
+        if step_s > 0:
+            rows = self._conn.execute(
+                "SELECT CAST(t_ts / ? AS INTEGER) * ? AS b, AVG(v) FROM vehicle_samples "
+                "WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts <= ? GROUP BY b ORDER BY b LIMIT ?",
+                (step_s, step_s, vehicle, k, since_ts, until_ts, limit)).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT t_ts, v FROM vehicle_samples WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts <= ? "
+                "ORDER BY t_ts LIMIT ?", (vehicle, k, since_ts, until_ts, limit)).fetchall()
+        return [(float(a), float(b)) for a, b in rows]
+
+    def vehicle_hourly_series(self, vehicle: str, k: str, since_ts: float, until_ts: float) -> list[dict[str, float]]:
+        rows = self._conn.execute(
+            "SELECT hour_ts, n, mean, min, max, first, last FROM vehicle_hourly "
+            "WHERE vehicle = ? AND k = ? AND hour_ts >= ? AND hour_ts <= ? ORDER BY hour_ts",
+            (vehicle, k, since_ts, until_ts)).fetchall()
+        names = ("hour_ts", "n", "mean", "min", "max", "first", "last")
+        return [dict(zip(names, r)) for r in rows]
+
+    def vehicle_baseline(self, vehicle: str, k: str) -> float | None:
+        """The first value ever seen for a key (start of the cumulative sum of a total_increasing statistic)."""
+        row = self._conn.execute(
+            "SELECT first FROM vehicle_hourly WHERE vehicle = ? AND k = ? ORDER BY hour_ts LIMIT 1",
+            (vehicle, k)).fetchone()
+        return row[0] if row else None
+
+    def vehicle_hourly_updated_since(self, mark: float, limit: int = 5000) -> list[tuple[str, str, dict[str, float]]]:
+        """Hourly rows changed after ``mark`` (oldest change first) as ``(vehicle, key, row)``."""
+        rows = self._conn.execute(
+            "SELECT vehicle, k, hour_ts, n, mean, min, max, first, last, updated FROM vehicle_hourly "
+            "WHERE updated > ? ORDER BY updated, vehicle, k, hour_ts LIMIT ?", (mark, limit)).fetchall()
+        names = ("hour_ts", "n", "mean", "min", "max", "first", "last", "updated")
+        return [(r[0], r[1], dict(zip(names, r[2:]))) for r in rows]
+
+    def prune_vehicle_samples(self, before_ts: float) -> int:
+        """Delete raw samples older than ``before_ts`` rounded down to the hour (hourly aggregates stay)."""
+        cutoff = int(before_ts // 3600) * 3600
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM vehicle_samples WHERE t_ts < ?", (cutoff,))
+        return cur.rowcount
