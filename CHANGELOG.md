@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **RSS file links can no longer reach your own network.** Links in a feed, and their redirects, that point to a private,
+  local or internal address are refused. If your files are served from your own network, switch on the new option
+  `rss_allow_local_network`. The feed address itself may always be local.
+
 ## 0.0.13
 
 - **Trip tracks are never erased by a re-send (2026-12-17).** `POST /api/trips` replaced every field of a known trip, so sending a

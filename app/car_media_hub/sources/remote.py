@@ -7,6 +7,7 @@ failure bookkeeping and finalisation are handled here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -14,7 +15,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Any, Callable, ClassVar
+from typing import AsyncIterator, TYPE_CHECKING, Any, Callable, ClassVar
 
 from ..config import Config, library_blocks, parse_hhmm
 from ..diskspace import NoSpaceError, ensure_free, is_no_space_error, min_free_bytes
@@ -159,6 +160,11 @@ class RemoteSource(Source):
         self._library_wait_logged = False
         self._space_reason = ""
         self._last_result: str | None = None
+
+    @contextlib.asynccontextmanager
+    async def download_client(self) -> AsyncIterator[HttpClient]:
+        """The client that downloads the files of one release; a source may restrict where it can connect."""
+        yield self.http
 
     def _flag(self, key: str, default: bool) -> bool:
         value = self.settings.get(key, default)
@@ -428,14 +434,15 @@ class RemoteSource(Source):
         self._downloading = True
         try:
             remaining = limit
-            for f in selected:
-                declared = max(0, f.size or 0)
-                max_bytes = min(declared, remaining) if declared > 0 else remaining
-                remaining -= await download_file(
-                    self.http, f.url, folder, f.name, max_bytes, f.checksum, f.checksum_algo,
-                    progress=lambda received, size, _n=f.name: self._report(release, _n, received, size),
-                    cancel=self._cancel, min_free=min_free, name_from_response=f.name_from_response,
-                )
+            async with self.download_client() as client:
+                for f in selected:
+                    declared = max(0, f.size or 0)
+                    max_bytes = min(declared, remaining) if declared > 0 else remaining
+                    remaining -= await download_file(
+                        client, f.url, folder, f.name, max_bytes, f.checksum, f.checksum_algo,
+                        progress=lambda received, size, _n=f.name: self._report(release, _n, received, size),
+                        cancel=self._cancel, min_free=min_free, name_from_response=f.name_from_response,
+                    )
         except (NoSpaceError, DownloadCancelled):
             await asyncio.to_thread(shutil.rmtree, folder, True)
             raise

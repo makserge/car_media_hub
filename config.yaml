@@ -55,6 +55,7 @@ options:
   rss_run_on_start: true
   rss_max_items_per_scan: 10
   rss_auto_approve: false
+  rss_allow_local_network: false
   browser_enabled: false
   browser_allow_unsandboxed: false
   region_storage_dir: /share/car_media_hub/regions
@@ -96,6 +97,7 @@ schema:
   rss_run_on_start: bool
   rss_max_items_per_scan: int(1,1000)
   rss_auto_approve: bool
+  rss_allow_local_network: bool
   browser_enabled: bool
   browser_allow_unsandboxed: bool
   region_storage_dir: str

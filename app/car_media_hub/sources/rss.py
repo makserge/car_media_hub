@@ -7,22 +7,54 @@ files of items without enclosures are downloaded by the person's own browser int
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import unquote, urlparse
 
-from ..netguard import safe_http_url
+import aiohttp
+
+from ..netguard import BlockedURL, host_problem, resolve_public, safe_http_url
 from ..names import dedupe_name, name_key, safe_component
 from ..rss.context import is_http_url
 from ..rss.feed import FeedItem, item_fingerprint, parse_feed, split_id
 from ..rss.state_keys import item_key, url_key
 from .base import Candidate, Outcome
-from .fetch import has_wanted_extension
+from .fetch import HttpClient, PermanentError, has_wanted_extension
 from .registry import register_source
 from .remote import RemoteFile, RemoteRelease, RemoteSource, is_wanted_file
 
 log = logging.getLogger(__name__)
+
+
+class _PublicResolver(aiohttp.ThreadedResolver):
+    """Resolves like the default resolver, but refuses a name that has any private, local or internal address.
+    The connection is made to the addresses checked here, so a DNS answer cannot change in between."""
+
+    async def resolve(self, host: str, port: int = 0, family: Any = 0) -> list[Any]:
+        found = await super().resolve(host, port, family)
+
+        async def addresses(_host: str, _port: int) -> list[str]:
+            return [entry["host"].split("%")[0] for entry in found]
+
+        try:
+            await resolve_public(host, port or 80, addresses)
+        except BlockedURL as exc:
+            raise PermanentError(f"not downloading from {host}: {exc}") from None
+        return found
+
+
+class _PublicConnector(aiohttp.TCPConnector):
+    """Refuses local hosts before connecting. Runs for every request, so also for every redirect hop, and also
+    for an address written as numbers, which aiohttp never passes to the resolver."""
+
+    async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:
+        host = req.url.host or ""
+        problem = host_problem(host)
+        if problem:
+            raise PermanentError(f"not downloading from {host}: {problem}")
+        return await super().connect(req, traces, timeout)
 
 
 @dataclass
@@ -55,8 +87,21 @@ class RssSource(RemoteSource):
         if not isinstance(feed_url, str) or not is_http_url(feed_url.strip()):
             raise ValueError(f"rss: 'feed_url' must be an http(s) URL, got {feed_url!r}")
         self.feed_url = feed_url.strip()
+        self.allow_local_network = self.settings.get("allow_local_network", self.cfg.rss_allow_local_network) is True
         self._items: dict[str, FeedItem] = {}
         self._warned: set[str] = set()
+
+    # ---- downloads
+    @contextlib.asynccontextmanager
+    async def download_client(self) -> AsyncIterator[HttpClient]:
+        """File links come from the feed, so they must not reach the own network unless the owner allows it.
+        The feed address itself is the owner's choice and is fetched with the ordinary client."""
+        if self.allow_local_network:
+            yield self.http
+            return
+        connector = _PublicConnector(resolver=_PublicResolver(), use_dns_cache=False)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            yield HttpClient(session, self.http.user_agent, self.http.retries, self.http.retry_delay)
 
     # ---- poll lifecycle
     async def poll(self) -> list[Candidate]:

@@ -51,6 +51,7 @@ class Config:
     rss_run_on_start: bool = True
     rss_max_items_per_scan: int = 10
     rss_auto_approve: bool = False
+    rss_allow_local_network: bool = False  # let file links of the feed point into the own network
     browser_enabled: bool = False  # the embedded browser (Chromium, Xvfb, filtering proxy): nothing of it starts unless on
     browser_allow_unsandboxed: bool = False  # start Chromium also when its sandbox cannot work here (a compromised page is then NOT contained)
     region_storage_dir: Path = Path("/share/car_media_hub/regions")  # offline map regions served to the car app
@@ -383,6 +384,7 @@ def load_config(path: Path = Path("/data/options.json"), data_dir: Path | None =
         rss_run_on_start=_bool(raw, "rss_run_on_start", True),
         rss_max_items_per_scan=_int(raw, "rss_max_items_per_scan", 10, 1, 1000),
         rss_auto_approve=_bool(raw, "rss_auto_approve", False),
+        rss_allow_local_network=_bool(raw, "rss_allow_local_network", False),
         browser_enabled=_bool(raw, "browser_enabled", False),
         browser_allow_unsandboxed=_bool(raw, "browser_allow_unsandboxed", False),
         region_storage_dir=_path(raw, "region_storage_dir", "/share/car_media_hub/regions"),

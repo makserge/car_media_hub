@@ -77,6 +77,9 @@ configuration:
   rss_auto_approve:
     name: Approve RSS releases automatically
     description: Move cleaned RSS releases straight to the library without asking. Off by default.
+  rss_allow_local_network:
+    name: Allow RSS downloads from the local network
+    description: Let file links of the feed point to addresses in your own network. Off by default. The feed address itself may always be local.
   browser_enabled:
     name: Enable the embedded browser
     description: Show RSS item pages in a browser inside this add-on and download archives from them. Off by default. When on, Chromium runs as an unprivileged user without the Supervisor token and behind a filter that refuses private addresses for what an honest browser requests. That filter does NOT contain a compromised browser. Chromium opens untrusted web sites; keep the add-on updated and leave this off if you do not need it. The browser has a single tab, so pop-ups and ad windows that you did not just click open are closed. Chromium comes from the Debian package of the add-on image and is only as current as the image build, so rebuild or update the add-on regularly. The browser refuses to start when that Chromium is too old. On Home Assistant OS this option is expected to stay unavailable, because the sandbox probe usually fails there.
