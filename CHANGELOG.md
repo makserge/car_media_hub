@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.14
 
 - **The embedded browser has two tabs.** A link that wants a new tab now opens a second one instead of replacing the page,
   with buttons to switch and close it. Downloads from both tabs are listed together, marked with their tab, and can be
