@@ -249,11 +249,15 @@ and recognises loops), so the browser goes straight to the article; the page's o
 page still appears, the browser goes to the real address again; if that fails too, the message names the reason and the link
 below it opens the real page in your own browser.
 
-**New tabs and pop-ups.** The browser has exactly one tab, the one you see. A link or form that wants a new tab
-(`target="_blank"`) opens in that tab, and `window.open` only works right after your own click. If a page still manages
-to open a new tab or window (advertisements do), it is closed at once, unless you clicked or pressed a key during the last
-3 seconds and the tab was opened by the viewed page: then its address is loaded in the viewed tab (when it is an allowed
-http(s) address) and the extra tab is closed. The viewed tab is never taken over by an ad that nobody asked for.
+**Two tabs.** The browser has at most two tabs. A link, form or `window.open` that wants a new tab opens it in the
+second one, when you clicked or pressed a key during the last 3 seconds; the first tab keeps its page. One click opens one
+tab. Switch with the two buttons above the picture; &times; closes the second tab. A further new tab is shown in the second
+tab again. The add-on opens the address itself, so a page that needs a connection to the window that opened it (or a form
+posted into a new tab) does not get it. Windows that nobody asked for, and addresses of known advertising services, are
+closed at once.
+
+**Downloads in both tabs.** Each tab can start downloads (one per click, two running at once in total). The list below the
+picture names the tab a download came from and has a *Cancel* button.
 
 **When the browser cannot show a page** it says so in the middle of the viewer, in place of the picture, with a link
 that opens the item in your own browser and a way back to the Media page; the viewer is never just empty:

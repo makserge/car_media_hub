@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The embedded browser has two tabs.** A link that wants a new tab now opens a second one instead of replacing the page,
+  with buttons to switch and close it. Downloads from both tabs are listed together, marked with their tab, and can be
+  cancelled there.
 - **RSS file links can no longer reach your own network.** Links in a feed, and their redirects, that point to a private,
   local or internal address are refused. If your files are served from your own network, switch on the new option
   `rss_allow_local_network`. The feed address itself may always be local.

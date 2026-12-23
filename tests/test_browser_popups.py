@@ -1,4 +1,4 @@
-"""New tabs / windows: only one tab is viewed. Unwanted ones are closed, a click that opens one loads it in the viewed tab."""
+"""New tabs / windows: unwanted ones are closed, one that a click opens is shown in a second tab (two tabs at most)."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -33,6 +33,12 @@ def make(tmp_path):
     browser._cmd = cmd
     browser._target = MAIN
     browser._main_frame = MAIN
+    opened = browser.opened = []
+
+    async def open_in_second_tab(url):  # the tab handling itself is tested in test_browser_two_tabs.py
+        opened.append(url)
+
+    browser.open_in_second_tab = open_in_second_tab
     return browser, calls
 
 
@@ -73,7 +79,7 @@ async def test_popup_after_an_old_click_is_closed(tmp_path):
     assert closed(calls) == ["POP1"] and not navigated(calls)
 
 
-async def test_new_tab_after_a_click_loads_in_the_viewed_tab_and_is_closed(tmp_path):
+async def test_new_tab_after_a_click_goes_to_the_second_tab_and_the_window_is_closed(tmp_path):
     browser, calls = make(tmp_path)
     browser._open_until = time.monotonic() + 3  # the viewer just clicked
     created(browser, url="")  # Chromium reports the address a moment later
@@ -81,7 +87,7 @@ async def test_new_tab_after_a_click_loads_in_the_viewed_tab_and_is_closed(tmp_p
     assert not closed(calls)
     changed(browser, "POP1", "https://files.example.com/album")
     await settle(0.25)
-    assert navigated(calls) == ["https://files.example.com/album"]
+    assert browser.opened == ["https://files.example.com/album"] and not navigated(calls)
     assert closed(calls) == ["POP1"]
 
 
@@ -90,7 +96,7 @@ async def test_new_tab_with_known_address_after_a_click(tmp_path):
     browser._open_until = time.monotonic() + 3
     created(browser, url="https://files.example.com/a")
     await settle(0.25)
-    assert navigated(calls) == ["https://files.example.com/a"] and closed(calls) == ["POP1"]
+    assert browser.opened == ["https://files.example.com/a"] and closed(calls) == ["POP1"]
 
 
 async def test_wanted_new_tab_to_a_private_address_is_closed_not_opened(tmp_path):
@@ -148,10 +154,17 @@ async def test_late_events_about_a_closed_tab_do_nothing(tmp_path):
     assert not calls
 
 
-def test_page_script_keeps_links_and_forms_in_the_viewed_tab():
-    # target=_blank links and forms become same-tab ones; window.open only follows a real click (user activation)
-    assert "t.target='_self'" in br.PAGE_SCRIPT and "f.target='_self'" in br.PAGE_SCRIPT
-    assert "userActivation.isActive" in br.PAGE_SCRIPT
+def test_page_script_leaves_new_windows_to_the_add_on():
+    assert "_self" not in br.PAGE_SCRIPT and "window.open" not in br.PAGE_SCRIPT
+
+
+async def test_one_click_opens_one_tab_only(tmp_path):
+    browser, calls = make(tmp_path)
+    browser._open_until = time.monotonic() + 3
+    created(browser, url="https://files.example.com/a")
+    created(browser, target="POP2", url="https://second.example.com/")
+    await settle(0.25)
+    assert browser.opened == ["https://files.example.com/a"] and sorted(closed(calls)) == ["POP1", "POP2"]
 
 
 async def test_download_from_a_wanted_new_tab_is_not_blocked_as_a_frame(tmp_path):
