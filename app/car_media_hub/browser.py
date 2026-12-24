@@ -56,12 +56,13 @@ MAX_REDIRECTS = 12  # redirects (HTTP or by script) after a click or an opened a
 IDLE_SECONDS = 600  # stop Chromium this long after the last viewer left (and no download runs)
 START_TIMEOUT = 25.0
 DOWNLOAD_GESTURE_SECONDS = 5.0  # ONE download is allowed this long after a click or key press of the viewer (then the window is used up)
-MAX_RUNNING_DOWNLOADS = 2
+MAX_RUNNING_DOWNLOADS = 3
+MAX_TABS = 3
 JPEG_QUALITY = 100  # while the page moves (the maximum; lower it, e.g. to 80, if the host is too slow)
 SHARP_DELAY = 0.4
 FRAME_GAP = 0.05  # seconds between two frames asked of Chromium (about 20 per second at most)
 POPUP_GESTURE_SECONDS = 3.0  # a new tab / window opened this long after a click or key press of the viewer was asked for
-# what belongs to one tab: swapped as a whole when the other tab is shown (see EmbeddedBrowser._swap)
+# what belongs to one tab: swapped as a whole when another tab is shown (see EmbeddedBrowser._select)
 TAB_FIELDS = ("_target", "_session", "_main_frame", "url", "title", "_intended", "_nav_until", "_commits", "_redirects",
               "_gate_redirects", "_seen_docs", "_ad_retries", "_refused")
 NEW_TAB_URL = "about:blank#car-media-hub-tab"  # marks the tab the add-on creates itself
@@ -302,8 +303,9 @@ class EmbeddedBrowser:
         self._idle_since = time.time()
         self.url = ""
         self.title = ""
-        self._parked: dict[str, Any] | None = None  # the tab that is not shown (TAB_FIELDS); at most two tabs exist
-        self._tab_index = 0  # which tab is shown: 0 the first one, 1 the second one
+        # empty while there is one tab; else one entry per tab (TAB_FIELDS), None at the place of the shown one
+        self._tabs: list[dict[str, Any] | None] = []
+        self._tab_index = 0  # which tab is shown, from 0
         self._tab_lock = asyncio.Lock()
         self._making_tab = False
         self.downloads: dict[str, dict[str, Any]] = {}
@@ -336,10 +338,8 @@ class EmbeddedBrowser:
             viewer.push_text(text)
 
     def _status(self) -> dict[str, Any]:
-        tabs = []
-        if self._parked is not None:
-            tabs = [{"url": self.url, "title": self.title}]
-            tabs.insert(0 if self._tab_index else 1, {"url": self._parked["url"], "title": self._parked["title"]})
+        shown = {"url": self.url, "title": self.title}
+        tabs = [shown if tab is None else {"url": tab["url"], "title": tab["title"]} for tab in self._tabs]
         return {"t": "state", "url": self.url, "title": self.title, "tabs": tabs, "tab": self._tab_index,
                 "downloads": list(self.downloads.values())[-8:]}
 
@@ -484,10 +484,11 @@ class EmbeddedBrowser:
             log.debug("browser: no title: %s", exc)
             return
         title = info.get("title", "")
+        other = self._parked_by("_target", target)
         if target == self._target:
             self.title = title
-        elif self._parked is not None and target == self._parked["_target"]:
-            self._parked["title"] = title
+        elif other is not None:
+            self._tabs[other]["title"] = title
         else:
             return
         self._broadcast(self._status())
@@ -842,16 +843,35 @@ class EmbeddedBrowser:
         except BrowserError:
             pass  # an older Chromium; typing still works in most pages
 
-    # ---- the two tabs
-    def _swap(self) -> None:
-        """Show the parked tab and park the shown one (state only; the picture is handled by the caller)."""
-        parked = self._parked
-        if parked is None:
+    # ---- the tabs
+    def _parked_by(self, key: str, value: Any) -> int | None:
+        """The number (from 0) of the tab that is not shown and has this target or session."""
+        if value is None:
+            return None
+        return next((i for i, tab in enumerate(self._tabs) if tab is not None and tab[key] == value), None)
+
+    def _select(self, index: int) -> None:
+        """Show tab ``index`` and park the shown one (state only; the picture is handled by the caller)."""
+        if not self._tabs or index == self._tab_index:
             return
-        self._parked = {name: getattr(self, name) for name in TAB_FIELDS}
-        for name, value in parked.items():
+        self._tabs[self._tab_index] = {name: getattr(self, name) for name in TAB_FIELDS}
+        for name, value in self._tabs[index].items():
             setattr(self, name, value)
-        self._tab_index = 1 - self._tab_index
+        self._tabs[index] = None
+        self._tab_index = index
+
+    def _drop_tab(self, index: int) -> None:
+        """Forget a tab that is not shown. The tabs after it move up, and so do the numbers in the download list."""
+        self._tabs.pop(index)
+        if index < self._tab_index:
+            self._tab_index -= 1
+        if len(self._tabs) < 2:
+            self._tabs = []
+        for row in self.downloads.values():
+            if row["tab"] == index + 1:
+                row["tab"] = 0
+            elif row["tab"] > index + 1:
+                row["tab"] -= 1
 
     async def _stop_cast_for_swap(self) -> None:
         self._end_loading()
@@ -877,55 +897,58 @@ class EmbeddedBrowser:
 
     async def switch_tab(self, index: int) -> None:
         async with self._tab_lock:
-            if self._parked is None or index not in (0, 1) or index == self._tab_index:
+            if index not in range(len(self._tabs)) or index == self._tab_index:
                 return
             async with self._cast_lock:
                 await self._stop_cast_for_swap()
-                self._swap()
+                self._select(index)
                 await self._show_tab()
 
     async def close_tab(self) -> None:
-        """Close the second tab; the first one is shown. Downloads are not touched."""
+        """Close the shown tab (never the first one); the one before it is shown. Downloads are not touched."""
         async with self._tab_lock:
-            if self._parked is None:
+            index = self._tab_index
+            if not self._tabs or index == 0:
                 return
             async with self._cast_lock:
-                if self._tab_index == 1:
-                    await self._stop_cast_for_swap()
-                    self._swap()
-                    await self._show_tab()
-                target, self._parked = self._parked["_target"], None
+                await self._stop_cast_for_swap()
+                self._select(index - 1)
+                target = self._tabs[index]["_target"]
+                self._drop_tab(index)
+                await self._show_tab()
             self._popup_closed.add(target)
             await self._close_target(target)
-            self._broadcast(self._status())
 
-    async def open_in_second_tab(self, url: str) -> None:
-        """Show ``url`` in the second tab, which is created when there is none. The first tab is never replaced.
-        The tab is made by the add-on (not the page), so every request of it passes the gate from the first one on."""
+    async def open_in_new_tab(self, url: str) -> None:
+        """Show ``url`` in another tab, which is created while there are fewer than MAX_TABS. With all of them open the
+        third one is used again (the second one when the third is shown). The first tab is never replaced.
+        A tab is made by the add-on (not the page), so every request of it passes the gate from the first one on."""
         async with self._tab_lock:
             async with self._cast_lock:
                 await self._stop_cast_for_swap()
-                if self._parked is None:
-                    first = {name: getattr(self, name) for name in TAB_FIELDS}
+                if len(self._tabs) < MAX_TABS:
+                    shown = {name: getattr(self, name) for name in TAB_FIELDS}
+                    before, index = list(self._tabs), self._tab_index
                     try:
                         self._making_tab = True
                         target = (await self._cdp.send("Target.createTarget", {"url": NEW_TAB_URL}))["targetId"]
                         self._popup_closed.discard(target)
-                        self._parked = first
-                        self._tab_index = 1
+                        tabs = list(before) or [None]
+                        tabs[index] = shown
+                        self._tabs, self._tab_index = tabs + [None], len(tabs)
                         self._target, self._session, self._main_frame = target, None, ""
                         self.url, self.title, self._intended, self._refused, self._seen_docs = "", "", "", None, {}
                         await self._prepare_page()
                     except BaseException:
-                        for name, value in first.items():
+                        for name, value in shown.items():
                             setattr(self, name, value)
-                        self._parked, self._tab_index = None, 0
+                        self._tabs, self._tab_index = before, index
                         await self._show_tab()
                         raise
                     finally:
                         self._making_tab = False
-                elif self._tab_index == 0:
-                    self._swap()
+                else:
+                    self._select(MAX_TABS - 1 if self._tab_index != MAX_TABS - 1 else 1)
                 self._nav_until = time.monotonic() + NAV_WINDOW  # asked for by the click: not a redirect
                 self._commits = self._redirects = self._gate_redirects = 0
                 self._intended, self._refused, self._seen_docs = "", None, {}
@@ -941,7 +964,7 @@ class EmbeddedBrowser:
         self._cdp, self._proc, self._http, self._session, self._target, self._xvfb = None, None, None, None, None, None
         self._popups.clear()
         self._popup_closed.clear()
-        self._parked, self._tab_index, self._making_tab = None, 0, False
+        self._tabs, self._tab_index, self._making_tab = [], 0, False
         self._open_until = 0.0
         self._proxy = None
         self._latest = None
@@ -993,14 +1016,15 @@ class EmbeddedBrowser:
 
     # ---- DevTools events (called from the reader: only schedule work, never wait for an answer)
     def _on_event(self, method: str, params: dict[str, Any], session: str | None) -> None:
-        parked = self._parked
+        other = self._parked_by("_session", session)
+        parked = self._tabs[other] if other is not None else None
         if method == "Page.loadEventFired":  # Chromium does not always report a title that arrives after the address
-            target = parked["_target"] if parked is not None and session == parked["_session"] else (
+            target = parked["_target"] if parked is not None else (
                 self._target if session == self._session else None)
             if target:
                 self._spawn(self._refresh_title(target))
             return
-        if parked is not None and session is not None and session == parked["_session"]:
+        if parked is not None:
             if method == "Fetch.requestPaused":  # must be answered, or the page in the other tab hangs
                 self._spawn(self._gate_parked(params, session))
                 return
@@ -1112,22 +1136,23 @@ class EmbeddedBrowser:
         elif method in ("Target.targetDestroyed", "Target.detachedFromTarget"):
             self._popups.pop(str(params.get("targetId", "")), None)
             gone_target, gone_session = params.get("targetId"), params.get("sessionId")
-            if self._parked is not None and ((gone_target and gone_target == self._parked["_target"]) or
-                                             (gone_session and gone_session == self._parked["_session"])):
-                if self._tab_index == 1:  # the first tab is gone, only the shown one is left
+            gone = self._parked_by("_target", gone_target or None)
+            if gone is None:
+                gone = self._parked_by("_session", gone_session or None)
+            if gone is not None:
+                if gone == 0:
                     log.warning("browser: the first tab was closed")
-                    self._tab_index = 0
-                self._parked = None
+                self._drop_tab(gone)
                 self._broadcast(self._status())
             elif (gone_target and gone_target == self._target) or (gone_session and gone_session == self._session):
-                if self._parked is not None and self._tab_index == 1:  # the second tab closed itself
+                if self._tabs and self._tab_index:  # another tab closed itself
                     self._spawn(self.close_tab())
                 else:
                     log.warning("browser: the page was closed")
 
     def _popup(self, info: dict[str, Any]) -> None:
         """A new tab or window (target=_blank, window.open, an ad). One that the viewer just asked for by a click or key
-        press is shown in the second tab (its address, once it is known; the page's own window is closed and the add-on
+        press is shown in another tab (its address, once it is known; the page's own window is closed and the add-on
         opens the address itself). Everything else is closed at once. Only the first event of a target decides; later
         ones just report its address."""
         target = str(info.get("targetId") or "")
@@ -1168,7 +1193,7 @@ class EmbeddedBrowser:
             pass
 
     async def _take_popup(self, target: str) -> None:
-        """Wait for the address of a new tab that the viewer asked for, close that window, open it in the second tab."""
+        """Wait for the address of a new tab that the viewer asked for, close that window, open it in another tab."""
         deadline = time.monotonic() + POPUP_GRACE_SECONDS
         url = ""
         while time.monotonic() < deadline and target in self._popups:
@@ -1187,12 +1212,12 @@ class EmbeddedBrowser:
             if is_ad_url(url):
                 log.info("browser: a new tab with an advertising address was closed: %s", url[:200])
                 return
-            log.info("browser: opening in the second tab: %s", url[:200])
+            log.info("browser: opening in another tab: %s", url[:200])
             try:
-                await self.open_in_second_tab(url)
+                await self.open_in_new_tab(url)
             except (BrowserError, KeyError, asyncio.TimeoutError) as exc:
-                log.warning("browser: could not open the second tab: %s", exc)
-                self._broadcast({"t": "notice", "message": "The second tab could not be opened."})
+                log.warning("browser: could not open another tab: %s", exc)
+                self._broadcast({"t": "notice", "message": "The new tab could not be opened."})
             return
         if target in self._popups:  # no address: perhaps a download in that tab; let it begin, then close
             await asyncio.sleep(max(0.0, deadline - time.monotonic()))
@@ -1208,11 +1233,11 @@ class EmbeddedBrowser:
         running = sum(1 for d in self.downloads.values() if d["state"] == "running")
         reason = ""
         frame = str(params.get("frameId") or "")
-        other = self._parked["_main_frame"] if self._parked else ""
-        tab = 1 + (1 - self._tab_index if frame and frame == other else self._tab_index)
+        others = {t["_main_frame"]: i for i, t in enumerate(self._tabs) if t is not None and t["_main_frame"]}
+        tab = 1 + others.get(frame, self._tab_index)
         if time.monotonic() > self._gesture_until:
             reason = "blocked: it started without a click or key press in this browser"
-        elif frame and self._main_frame and frame != self._main_frame and frame != other and frame not in self._popups:  # (an older Chromium sends no frameId: the click alone counts)
+        elif frame and self._main_frame and frame != self._main_frame and frame not in others and frame not in self._popups:  # (an older Chromium sends no frameId: the click alone counts)
             reason = "blocked: it was started by an embedded frame, not by the page itself"
         elif name is None:
             reason = "not an archive: only zip, rar, 7z and tar files are taken"
@@ -1671,7 +1696,7 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 #bar a,#bar button{color:#8cf;background:none;border:1px solid #3a3a3a;border-radius:4px;padding:4px 9px;font:inherit;cursor:pointer;text-decoration:none}
 #bar button:disabled{opacity:.4}
 #tabs{display:flex;gap:2px;flex:0 1 auto;min-width:0}#tabs[hidden]{display:none}
-#bar #tab0,#bar #tab1{max-width:14vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#bar #tabs button.on{background:#2980b9;color:#fff;border-color:#2980b9}
+#bar #tab0,#bar #tab1,#bar #tab2{max-width:10vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#bar #tabs button.on{background:#2980b9;color:#fff;border-color:#2980b9}
 #dl button{margin-left:8px;color:#8cf;background:none;border:1px solid #555;border-radius:4px;cursor:pointer}
 #url{flex:1 1 auto;min-width:60px;background:#111;color:#eee;border:1px solid #3a3a3a;border-radius:4px;padding:5px 8px;font:inherit}
 #stage{position:absolute;left:0;right:0;top:42px;bottom:0;overflow:hidden;background:#fff;overscroll-behavior:none}
@@ -1699,7 +1724,7 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 <div id="bar">
 <a href="./" id="back">&#9664; Media</a>
 <button id="reload" title="Reload">&#8635;</button><button id="stop" title="Stop loading">&#10005;</button>
-<span id="tabs" hidden><button id="tab0"></button><button id="tab1"></button><button id="tabx" title="Close the second tab">&#215;</button></span>
+<span id="tabs" hidden><button id="tab0"></button><button id="tab1"></button><button id="tab2"></button><button id="tabx" title="Close this tab">&#215;</button></span>
 <input id="url" placeholder="https://" autocomplete="off" spellcheck="false">
 <button id="go">Go</button>
 </div>
@@ -1840,14 +1865,17 @@ function draw(blob){ /* one frame at a time: a frame that arrives while one is d
 function renderTabs(list, shown){
   document.getElementById('tabs').hidden = list.length < 2;
   if (list.length < 2) return;
-  [0, 1].forEach(function(i){
+  document.getElementById('tabx').hidden = shown === 0;
+  [0, 1, 2].forEach(function(i){
     var b = document.getElementById('tab' + i);
+    b.hidden = i >= list.length;
+    if (b.hidden) return;
     b.textContent = (i + 1) + ': ' + (list[i].title || list[i].url || 'New tab');
     b.title = list[i].url || '';
     b.className = i === shown ? 'on' : '';
   });
 }
-[0, 1].forEach(function(i){ document.getElementById('tab' + i).onclick = function(){ send({t: 'tab', i: i}); }; });
+[0, 1, 2].forEach(function(i){ document.getElementById('tab' + i).onclick = function(){ send({t: 'tab', i: i}); }; });
 document.getElementById('tabx').onclick = function(){ send({t: 'closetab'}); };
 function renderDownloads(list){
   dl.textContent = '';

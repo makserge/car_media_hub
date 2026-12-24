@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.15
+
+- **The embedded browser has three tabs** (was two), with three downloads at once (was two). The close button closes the
+  tab that is shown; the first tab stays.
+
 ## 0.0.14
 
 - **The embedded browser has two tabs.** A link that wants a new tab now opens a second one instead of replacing the page,

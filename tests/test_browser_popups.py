@@ -1,4 +1,4 @@
-"""New tabs / windows: unwanted ones are closed, one that a click opens is shown in a second tab (two tabs at most)."""
+"""New tabs / windows: unwanted ones are closed, one that a click opens is shown in a another tab (three tabs at most)."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -35,10 +35,10 @@ def make(tmp_path):
     browser._main_frame = MAIN
     opened = browser.opened = []
 
-    async def open_in_second_tab(url):  # the tab handling itself is tested in test_browser_two_tabs.py
+    async def open_in_new_tab(url):  # the tab handling itself is tested in test_browser_tabs.py
         opened.append(url)
 
-    browser.open_in_second_tab = open_in_second_tab
+    browser.open_in_new_tab = open_in_new_tab
     return browser, calls
 
 
@@ -79,7 +79,7 @@ async def test_popup_after_an_old_click_is_closed(tmp_path):
     assert closed(calls) == ["POP1"] and not navigated(calls)
 
 
-async def test_new_tab_after_a_click_goes_to_the_second_tab_and_the_window_is_closed(tmp_path):
+async def test_new_tab_after_a_click_goes_to_another_tab_and_the_window_is_closed(tmp_path):
     browser, calls = make(tmp_path)
     browser._open_until = time.monotonic() + 3  # the viewer just clicked
     created(browser, url="")  # Chromium reports the address a moment later

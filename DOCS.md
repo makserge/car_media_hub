@@ -249,15 +249,15 @@ and recognises loops), so the browser goes straight to the article; the page's o
 page still appears, the browser goes to the real address again; if that fails too, the message names the reason and the link
 below it opens the real page in your own browser.
 
-**Two tabs.** The browser has at most two tabs. A link, form or `window.open` that wants a new tab opens it in the
-second one, when you clicked or pressed a key during the last 3 seconds; the first tab keeps its page. One click opens one
-tab. Switch with the two buttons above the picture; &times; closes the second tab. A further new tab is shown in the second
-tab again. The add-on opens the address itself, so a page that needs a connection to the window that opened it (or a form
-posted into a new tab) does not get it. Windows that nobody asked for, and addresses of known advertising services, are
-closed at once.
+**Three tabs.** The browser has at most three tabs. A link, form or `window.open` that wants a new tab opens it in
+another one, when you clicked or pressed a key during the last 3 seconds; the tab you came from keeps its page. One click
+opens one tab. Switch with the buttons above the picture; &times; closes the shown tab (the first one stays). With three
+tabs open, a further new tab is shown in the third one (in the second one when you are in the third). The add-on opens the
+address itself, so a page that needs a connection to the window that opened it (or a form posted into a new tab) does not
+get it. Windows that nobody asked for, and addresses of known advertising services, are closed at once.
 
-**Downloads in both tabs.** Each tab can start downloads (one per click, two running at once in total). The list below the
-picture names the tab a download came from and has a *Cancel* button.
+**Downloads from all tabs.** Each tab can start downloads (one per click, three running at once in total). The list below
+the picture names the tab a download came from and has a *Cancel* button.
 
 **When the browser cannot show a page** it says so in the middle of the viewer, in place of the picture, with a link
 that opens the item in your own browser and a way back to the Media page; the viewer is never just empty:
@@ -320,7 +320,7 @@ Measures:
   172.30.32.0/23 network), carrier-grade NAT or other non-public addresses is refused, as are single-label names such as
   `supervisor` or `homeassistant`, `.local`/`.lan`/`.internal` names and port 25. The proxy connects to the checked
   address itself, so DNS rebinding does not help a page. The add-on's own ports (8099, 8100) are unreachable.
-- Limits: two renderer processes, a 384 MB script heap per renderer, two downloads at once, a session is ended after
+- Limits: two renderer processes, a 384 MB script heap per renderer, three downloads at once, a session is ended after
   4 hours, and Chromium, Xvfb and any helper of the browser user are killed when the browser stops or the add-on
   shuts down.
 - Chromium comes from Debian's own repository (the image is based on Debian trixie, `build.yaml`), where the Debian

@@ -1,5 +1,5 @@
 name: Car Media and Trips
-version: "0.0.14"
+version: "0.0.15"
 slug: car_media_hub
 description: Watches an inbox and RSS feeds for new music, cleans it, asks you to approve or decline in Home Assistant, serves the library to the car app and collects its trips and energy use.
 url: https://github.com/example/ha-car-media-hub
