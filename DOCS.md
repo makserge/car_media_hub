@@ -240,8 +240,8 @@ not click through them by itself; it gives you a browser of its own for that. It
    neither `rss_auto_approve` nor `pending_timeout_action: approve` applies to them; you decide. The downloads of the open page are listed
    under the picture, and the item is marked **done** by itself when a file has arrived (opening an item does not mark it).
 4. The browser stops by itself ten minutes after you leave the page (not while a download runs). Cookies are kept
-   in `/data/browser-profile`, so a site you logged in to remembers you. Pages are never cached: every click on a feed
-   item loads that item's page again.
+   in `/data/browser-profile`, so a site you logged in to remembers you. Every click on a feed item or typed address
+   empties the cache first, so the page is loaded again; links followed inside a site may reuse what was just loaded.
 
 **Links through trackers and ads.** Feed links that go through click trackers, ad redirectors, feed proxies or consent pages are
 resolved by the add-on itself before the browser opens them (it follows the chain through the same network filter, up to 15 hops,

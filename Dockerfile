@@ -4,11 +4,11 @@ FROM $BUILD_FROM
 # Debian (trixie) base: Chromium comes from Debian's own repository, where the security team ships updates.
 # python3-aiohttp / python3-mutagen come from apt (no pip, no compiler, no wheels needed on any architecture).
 # 7zip and libarchive-tools (bsdtar) extract .7z and .rar releases; Chromium is the browser of the Review page.
-# --no-install-recommends leaves out Chromium's recommended fonts, so the two font packages are named here: freefont (wide
-# Latin/Cyrillic/Greek coverage) and liberation (Arial/Times/Courier metrics that most web pages ask for).
+# --no-install-recommends leaves out Chromium's recommended fonts, so the font packages are named here: freefont (wide
+# Latin/Cyrillic/Greek coverage), noto-color-emoji (else emoji are empty boxes) and liberation (Arial/Times/Courier metrics that most web pages ask for).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-       python3 python3-aiohttp python3-mutagen ca-certificates 7zip libarchive-tools chromium xvfb fonts-freefont-ttf fonts-liberation \
+       python3 python3-aiohttp python3-mutagen ca-certificates 7zip libarchive-tools chromium xvfb fonts-freefont-ttf fonts-liberation fonts-noto-color-emoji \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

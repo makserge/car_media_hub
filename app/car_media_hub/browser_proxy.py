@@ -176,7 +176,9 @@ class FilteringProxy:
             if tunnel:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
-                await asyncio.gather(self._pipe(reader, up_writer), self._pipe(up_reader, writer))
+                # one clock for both directions: during a download the browser sends nothing for as long as it lasts
+                moved = [asyncio.get_running_loop().time()]
+                await asyncio.gather(self._pipe(reader, up_writer, moved), self._pipe(up_reader, writer, moved))
             else:
                 await self._exchange(reader, writer, up_reader, up_writer, pending, body_length)
         finally:
@@ -239,12 +241,22 @@ class FilteringProxy:
         await FilteringProxy._pipe(up_reader, writer)
 
     @staticmethod
-    async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+    async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter, moved: list[float] | None = None) -> None:
+        """Copy ``src`` to ``dst`` until it ends or nothing moved for IDLE_TIMEOUT. ``moved`` holds the time of the last
+        data of a tunnel, shared by its two directions."""
+        loop = asyncio.get_running_loop()
+        moved = [loop.time()] if moved is None else moved
         try:
             while True:
-                data = await asyncio.wait_for(src.read(65536), IDLE_TIMEOUT)
+                try:
+                    data = await asyncio.wait_for(src.read(65536), IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    if loop.time() - moved[0] < IDLE_TIMEOUT:
+                        continue  # this side is quiet, the other one is not
+                    break
                 if not data:
                     break
+                moved[0] = loop.time()
                 dst.write(data)
                 await dst.drain()
         except (ConnectionError, asyncio.TimeoutError, OSError):

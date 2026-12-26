@@ -128,3 +128,59 @@ async def test_proxy_tunnels_connect_to_the_checked_address(monkeypatch):
     finally:
         await proxy.stop()
         server.close()
+
+
+async def open_tunnel(monkeypatch, server, idle: float):
+    """A CONNECT tunnel through the proxy to a local ``server`` handler, with a short idle time."""
+    monkeypatch.setattr(bpx, "IDLE_TIMEOUT", idle)
+    target = await asyncio.start_server(server, "127.0.0.1", 0)
+    target_port = target.sockets[0].getsockname()[1]
+
+    async def fake_resolve(host, port, resolver):
+        return "127.0.0.1"
+
+    monkeypatch.setattr(bpx, "resolve_public", fake_resolve)
+    proxy = bpx.FilteringProxy()
+    port = await proxy.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(f"CONNECT files.example.com:{target_port} HTTP/1.1\r\n\r\n".encode())
+    assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+
+    async def close():
+        writer.close()
+        await proxy.stop()
+        target.close()
+
+    return reader, writer, close
+
+
+async def test_a_long_download_is_not_cut_because_the_browser_sends_nothing(monkeypatch):
+    chunks = 20
+
+    async def slow_file(reader, writer):
+        await reader.read(3)
+        for _ in range(chunks):
+            writer.write(b"x" * 1000)
+            await writer.drain()
+            await asyncio.sleep(0.1)  # 2 s in all, the browser is silent the whole time
+        writer.close()
+
+    reader, writer, close = await open_tunnel(monkeypatch, slow_file, idle=0.5)
+    try:
+        writer.write(b"GET")
+        got = await asyncio.wait_for(reader.read(), 10)
+        assert len(got) == chunks * 1000
+    finally:
+        await close()
+
+
+async def test_a_tunnel_with_no_traffic_at_all_is_still_closed(monkeypatch):
+    async def silent(reader, writer):
+        await reader.read()
+        writer.close()
+
+    reader, writer, close = await open_tunnel(monkeypatch, silent, idle=0.3)
+    try:
+        assert await asyncio.wait_for(reader.read(), 5) == b""
+    finally:
+        await close()

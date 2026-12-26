@@ -58,7 +58,10 @@ START_TIMEOUT = 25.0
 DOWNLOAD_GESTURE_SECONDS = 5.0  # ONE download is allowed this long after a click or key press of the viewer (then the window is used up)
 MAX_RUNNING_DOWNLOADS = 3
 MAX_TABS = 3
-JPEG_QUALITY = 100  # while the page moves (the maximum; lower it, e.g. to 80, if the host is too slow)
+MAX_DEVICE_PIXELS = 2560 * 1600  # a page is never rendered with more pixels than this (there is no GPU): the pixel ratio is lowered
+JPEG_QUALITY = 80  # while the page moves; the still picture that follows is lossless
+FRAMES_IN_FLIGHT = 3  # pictures on their way to one viewer; while so many are not confirmed, only the newest one is kept
+ACK_TIMEOUT = 10.0  # a viewer that confirmed nothing for this long gets pictures again
 SHARP_DELAY = 0.4
 FRAME_GAP = 0.05  # seconds between two frames asked of Chromium (about 20 per second at most)
 POPUP_GESTURE_SECONDS = 3.0  # a new tab / window opened this long after a click or key press of the viewer was asked for
@@ -206,6 +209,16 @@ class _Viewer:
         self.frame: bytes | None = None
         self.texts: list[str] = []
         self.event = asyncio.Event()
+        self.acking = False  # the page confirms pictures (an older, still open page does not and gets every one)
+        self.inflight = 0
+
+    def ack(self) -> None:
+        self.acking = True
+        self.inflight = max(0, self.inflight - 1)
+        self.event.set()
+
+    def held(self) -> bool:
+        return self.acking and self.inflight >= FRAMES_IN_FLIGHT
 
     def push_frame(self, data: bytes) -> None:
         self.frame = data  # a slow viewer skips frames instead of queueing them
@@ -297,8 +310,11 @@ class EmbeddedBrowser:
         self._loading = False  # a new page was asked for and has not been committed yet: no frames of the old one are shown
         self._loading_timer: asyncio.TimerHandle | None = None
         self._cast_lock = asyncio.Lock()
+        # a screenshot puts the page size it found back when it is done, undoing a size set meanwhile: never both at once
+        self._metrics_lock = asyncio.Lock()
         self._sharp_timer: asyncio.TimerHandle | None = None
-        self._sharp_until = 0.0
+        self._capturing = 0  # screenshots being taken: each makes Chromium send screencast frames of its own
+        self._seen_frames: dict[tuple[int, int] | None, bytes] = {}  # the last moving frame of each size
         self._item: tuple[str, str] | None = None  # (rss source name, item id) the downloads belong to
         self._idle_since = time.time()
         self.url = ""
@@ -511,6 +527,7 @@ class EmbeddedBrowser:
     def _begin_loading(self) -> None:
         self._loading = True
         self._latest = None  # the picture of the previous page must not be shown for the new one
+        self._seen_frames.clear()
         self._have_frame = False
         self._broadcast({"t": "loading"})
         if self._loading_timer:
@@ -599,10 +616,9 @@ class EmbeddedBrowser:
         """The page stopped changing: replace the last (compressed) frame by one lossless picture (PNG)."""
         if seq != self._frame_seq or not self._viewers or not self._alive():
             return
-        result = await self._cmd("Page.captureScreenshot", {"format": "png"})
+        result = await self._capture({"format": "png", "optimizeForSpeed": True})
         if seq != self._frame_seq:
             return
-        self._sharp_until = time.monotonic() + 0.5
         data = base64.b64decode(result.get("data", ""))
         if not data:
             return  # no picture is not a picture (the check in _picture_check then says so)
@@ -619,13 +635,21 @@ class EmbeddedBrowser:
         for viewer in self._viewers:
             viewer.push_frame(data)
 
+    async def _capture(self, params: dict[str, Any]) -> dict[str, Any]:
+        async with self._metrics_lock:
+            self._capturing += 1
+            try:
+                return await self._cmd("Page.captureScreenshot", params)
+            finally:
+                self._capturing -= 1
+
     async def _shot(self) -> None:
         """A moving frame that does not match the page area is replaced by a screenshot of the page itself."""
         if self._shot_busy or self._loading or not self._viewers or not self._alive():
             return
         self._shot_busy = True
         try:
-            result = await self._cmd("Page.captureScreenshot", {"format": "jpeg", "quality": 90})
+            result = await self._capture({"format": "jpeg", "quality": JPEG_QUALITY})
             data = base64.b64decode(result.get("data", ""))
             if data and not self._loading:
                 self._latest = data
@@ -833,7 +857,6 @@ class EmbeddedBrowser:
         await self._cmd("Network.enable")
         # every page and frame request is checked (scheme, host) before it is sent; sub-resources go through the proxy
         await self._cmd("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
-        await self._cmd("Network.setCacheDisabled", {"cacheDisabled": True})  # a page is always fetched again
         try:
             await self._cmd("Network.setBypassServiceWorker", {"bypass": True})
         except BrowserError:
@@ -888,7 +911,8 @@ class EmbeddedBrowser:
         """The picture of the tab that is shown now (the caller holds the cast lock)."""
         try:
             await self._cdp.send("Target.activateTarget", {"targetId": self._target})
-            await self._cmd("Emulation.setDeviceMetricsOverride", self._metrics())
+            async with self._metrics_lock:
+                await self._cmd("Emulation.setDeviceMetricsOverride", self._metrics())
         except (BrowserError, asyncio.TimeoutError) as exc:
             log.debug("browser: showing the tab failed: %s", exc)
         if self._viewers:
@@ -1054,7 +1078,16 @@ class EmbeddedBrowser:
             size = _jpeg_size(frame)
             # the picture must be exactly the page area: a frame with an offset (a bar above the page) or another size would
             # be drawn shifted or stretched, so links would not be where the mouse is (hand over the wrong link, wrong click)
-            ok = abs(offset or 0) < 1 and (size is None or (abs(size[0] - width * ratio) <= 3 and abs(size[1] - height * ratio) <= 3))
+            # Chromium may send the frames of a HiDPI page in CSS pixels: the same area, drawn larger by the viewer
+            css = size is not None and abs(size[0] - width) <= 3 and abs(size[1] - height) <= 3
+            ok = abs(offset or 0) < 1 and (size is None or css or (abs(size[0] - width * ratio) <= 3 and abs(size[1] - height * ratio) <= 3))
+            if self._capturing and ratio > 1 and size is not None and not css:
+                return  # made by the screenshot itself
+            # A screenshot makes Chromium send the unchanged page again: passing that on would replace the sharp still and
+            # ask for the next one, for ever
+            if self._seen_frames.get(size) == frame:
+                return
+            self._seen_frames[size] = frame
             if ok != self._frames_ok:
                 self._frames_ok = ok
                 log.info("browser: moving frames %s (frame %s, page %sx%s, offsetTop %s)", "match the page" if ok else
@@ -1066,12 +1099,11 @@ class EmbeddedBrowser:
                     viewer.push_frame(frame)
             else:
                 self._spawn(self._shot())
-            if time.monotonic() > self._sharp_until:  # a frame caused by the still picture itself does not ask for another
-                self._frame_seq += 1
-                if self._sharp_timer:
-                    self._sharp_timer.cancel()
-                seq = self._frame_seq
-                self._sharp_timer = asyncio.get_running_loop().call_later(SHARP_DELAY, lambda: self._spawn(self._sharp(seq)))
+            self._frame_seq += 1
+            if self._sharp_timer:
+                self._sharp_timer.cancel()
+            seq = self._frame_seq
+            self._sharp_timer = asyncio.get_running_loop().call_later(SHARP_DELAY, lambda: self._spawn(self._sharp(seq)))
         elif method == "Page.frameNavigated":
             frame = params.get("frame", {})
             if session == self._session and not frame.get("parentId"):
@@ -1359,10 +1391,12 @@ class EmbeddedBrowser:
 
     async def resize(self, width: int, height: int, ratio: float = 1.0) -> None:
         """Make the page as large as the viewer's window, at the viewer's pixel density (nothing is cut off or scaled)."""
-        size = (max(320, min(MAX_PAGE[0], width)), max(240, min(MAX_PAGE[1], height)), max(1.0, min(2.0, ratio)))
+        width, height = max(320, min(MAX_PAGE[0], width)), max(240, min(MAX_PAGE[1], height))
+        size = (width, height, max(1.0, min(2.0, ratio, (MAX_DEVICE_PIXELS / (width * height)) ** 0.5)))
         if size == self._size:
             return
         self._size = size
+        self._seen_frames.clear()
         async with self._cast_lock:
             was_casting = self._casting
             if was_casting:
@@ -1371,7 +1405,8 @@ class EmbeddedBrowser:
                     await self._cmd("Page.stopScreencast")
                 except (BrowserError, asyncio.TimeoutError) as exc:
                     log.debug("browser: screencast stop failed: %s", exc)
-            await self._page_cmd_retrying("Emulation.setDeviceMetricsOverride", self._metrics())
+            async with self._metrics_lock:
+                await self._page_cmd_retrying("Emulation.setDeviceMetricsOverride", self._metrics())
             if was_casting or self._viewers:
                 await self._start_cast_locked()
 
@@ -1403,6 +1438,7 @@ class EmbeddedBrowser:
         is never final: it is asked again here, and once more when the page is committed (see _end_loading)."""
         if self._casting:
             return
+        self._seen_frames.clear()  # a new screencast (also of another tab): its first frame is always shown
         if await self._page_cmd_retrying("Page.startScreencast", self._screencast()):
             self._casting = True
             self._frame_seq += 1
@@ -1616,7 +1652,8 @@ class EmbeddedBrowser:
 
     # ---- the viewer WebSocket
     async def serve(self, request: web.Request) -> web.StreamResponse:
-        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1_000_000)
+        # no permessage-deflate: the pictures are compressed already, deflating them only costs time
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1_000_000, compress=False)
         await ws.prepare(request)
         viewer = _Viewer()
         try:
@@ -1658,7 +1695,11 @@ class EmbeddedBrowser:
                 if msg.type != aiohttp.WSMsgType.TEXT:
                     continue
                 try:
-                    await self.handle(json.loads(msg.data))
+                    message = json.loads(msg.data)
+                    if message.get("t") == "ack":
+                        viewer.ack()
+                        continue
+                    await self.handle(message)
                 except (BrowserError, ValueError, TypeError, asyncio.TimeoutError) as exc:
                     viewer.push_text(json.dumps({"t": "notice", "message": str(exc) or "the browser did not answer in time"}))
         finally:
@@ -1673,13 +1714,17 @@ class EmbeddedBrowser:
 async def _pump(ws: web.WebSocketResponse, viewer: _Viewer) -> None:
     try:
         while True:
-            await viewer.event.wait()
+            try:
+                await asyncio.wait_for(viewer.event.wait(), ACK_TIMEOUT if viewer.held() else None)
+            except asyncio.TimeoutError:
+                viewer.inflight = 0
             viewer.event.clear()
             texts, viewer.texts = viewer.texts, []
             for text in texts:
                 await ws.send_str(text)
-            if viewer.frame is not None:
+            if viewer.frame is not None and not viewer.held():
                 frame, viewer.frame = viewer.frame, None
+                viewer.inflight += 1
                 await ws.send_bytes(frame)
     except (ConnectionError, RuntimeError, asyncio.CancelledError):
         return
@@ -1772,10 +1817,11 @@ failClose.addEventListener('click', unfail);
 function send(o){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function measure(){ /* the page fills the free area of the window at the screen's pixel density: sharp, nothing cut off */
   var sw = Math.max(320, Math.floor(stage.clientWidth)), sh = Math.max(240, Math.floor(stage.clientHeight));
-  var d = Math.min(2, window.devicePixelRatio || 1);
-  if (Math.abs(sw - W) < 2 && Math.abs(sh - H) < 2 && d === DPR && canvas.width === Math.round(W * d)) return false;
-  W = sw; H = sh; DPR = d; canvas.width = Math.round(sw * d); canvas.height = Math.round(sh * d);
-  canvas.style.width = sw + 'px'; canvas.style.height = sh + 'px';
+  var d = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  if (Math.abs(sw - W) < 2 && Math.abs(sh - H) < 2 && d === DPR && canvas.width === Math.floor(W * d)) return false;
+  W = sw; H = sh; DPR = d; canvas.width = Math.floor(sw * d); canvas.height = Math.floor(sh * d);
+  /* one canvas pixel on one screen pixel, also at 125 % or 150 % */
+  canvas.style.width = canvas.width / d + 'px'; canvas.style.height = canvas.height / d + 'px';
   return true;
 }
 /* "Media" steps back in the history when the Media page is where we came from: a plain link would add one more entry
@@ -1790,7 +1836,7 @@ document.getElementById('back').addEventListener('click', goBack);
 document.getElementById('failback').addEventListener('click', goBack);
 function announce(){ send({t: 'resize', w: W, h: H, dpr: DPR}); }
 var resizeTimer = null;
-function onResize(){ if (measure()){ clearTimeout(resizeTimer); resizeTimer = setTimeout(announce, 150); } }
+function onResize(){ if (measure()){ if (lastBlob) draw(lastBlob); /* a new size empties the canvas */ clearTimeout(resizeTimer); resizeTimer = setTimeout(announce, 150); } }
 if (window.ResizeObserver) new ResizeObserver(onResize).observe(stage); else window.addEventListener('resize', onResize);
 var silentCloses = 0; /* connections in a row that closed without a single message of the add-on */
 function connect(){
@@ -1803,6 +1849,8 @@ function connect(){
   ws.onmessage = function(e){
     if (!heard){ heard = true; if (silentCloses >= 3) unfail(); silentCloses = 0; }
     if (typeof e.data !== 'string'){
+      send({t: 'ack'}); /* the add-on holds pictures back while this link cannot keep up */
+      lastBlob = e.data;
       draw(e.data);
       return;
     }
@@ -1839,18 +1887,22 @@ function connect(){
     });
   };
 }
-var decoding = false, queued = null, badFrames = 0;
+var decoding = false, queued = null, badFrames = 0, lastBlob = null;
+function blit(im){ /* a picture of the canvas's size is copied pixel for pixel; only another size is scaled */
+  if (Math.abs(im.width - canvas.width) <= 3 && Math.abs(im.height - canvas.height) <= 3) ctx.drawImage(im, 0, 0);
+  else { ctx.imageSmoothingQuality = 'high'; ctx.drawImage(im, 0, 0, canvas.width, canvas.height); }
+}
 function paintImage(blob){ /* the way for browsers without createImageBitmap (or when it refuses the picture) */
   return new Promise(function(resolve, reject){
     var im = new Image(), src = URL.createObjectURL(blob);
-    im.onload = function(){ ctx.drawImage(im, 0, 0, canvas.width, canvas.height); URL.revokeObjectURL(src); resolve(); };
+    im.onload = function(){ blit(im); URL.revokeObjectURL(src); resolve(); };
     im.onerror = function(){ URL.revokeObjectURL(src); reject(new Error('the picture could not be decoded')); };
     im.src = src;
   });
 }
 function paint(blob){
   if (!window.createImageBitmap) return paintImage(blob);
-  return createImageBitmap(blob).then(function(b){ ctx.drawImage(b, 0, 0, canvas.width, canvas.height); if (b.close) b.close(); }, function(){ return paintImage(blob); });
+  return createImageBitmap(blob).then(function(b){ blit(b); if (b.close) b.close(); }, function(){ return paintImage(blob); });
 }
 function draw(blob){ /* one frame at a time: a frame that arrives while one is decoded replaces the one waiting */
   if (decoding){ queued = blob; return; }
@@ -1898,48 +1950,56 @@ function pos(e){
   return {x: Math.max(0, Math.min(W - 1, (e.clientX - r.left) * W / r.width)), y: Math.max(0, Math.min(H - 1, (e.clientY - r.top) * H / r.height))};
 }
 function mods(e){ return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0); }
-var last = 0;
+var last = 0, pendingMove = null, moveTimer = null;
 var dragging = false;
 canvas.addEventListener('mouseup', function(e){
   if (e.button === 3 || e.button === 4){ e.preventDefault(); send({t: e.button === 3 ? 'back' : 'forward'}); }
 });
 canvas.addEventListener('auxclick', function(e){ e.preventDefault(); });
-function moveMsg(e){ var p = pos(e); send({t: 'mouse', k: 'move', x: p.x, y: p.y, m: e.buttons, mod: mods(e)}); }
-canvas.addEventListener('mousemove', function(e){
-  if (dragging) return;
-  var now = Date.now(); if (now - last < 50) return; last = now; moveMsg(e);
-});
+function dropMove(){ clearTimeout(moveTimer); moveTimer = null; pendingMove = null; }
+function flushMove(){ var m = pendingMove; dropMove(); if (m){ last = Date.now(); send(m); } }
+/* at most one move per gap, and always the last one: the pointer must end where the mouse stopped */
+function moveMsg(e, gap){
+  var p = pos(e); pendingMove = {t: 'mouse', k: 'move', x: p.x, y: p.y, m: e.buttons, mod: mods(e)};
+  var wait = gap - (Date.now() - last);
+  if (wait <= 0) flushMove(); else if (!moveTimer) moveTimer = setTimeout(flushMove, wait);
+}
+canvas.addEventListener('mousemove', function(e){ if (!dragging) moveMsg(e, 50); });
 canvas.addEventListener('mousedown', function(e){
   e.preventDefault();
   if (e.button > 2) return; /* the side buttons act on mouse up */
-  kbd.focus(); dragging = true; var p = pos(e);
+  kbd.focus(); dragging = true; dropMove(); var p = pos(e);
   send({t: 'mouse', k: 'down', x: p.x, y: p.y, b: e.button, m: e.buttons, c: e.detail || 1, mod: mods(e)});
 });
 /* while a button is held the whole window follows the mouse, so a scrollbar or a selection can be dragged past the edge */
 window.addEventListener('mousemove', function(e){
-  if (!dragging) return;
-  var now = Date.now(); if (now - last < 16) return; last = now; moveMsg(e);
+  if (dragging) moveMsg(e, 16);
 });
 window.addEventListener('mouseup', function(e){
-  if (!dragging) return; dragging = false; var p = pos(e);
+  if (!dragging) return; dragging = false; dropMove(); var p = pos(e);
   send({t: 'mouse', k: 'up', x: p.x, y: p.y, b: e.button, m: e.buttons, c: e.detail || 1, mod: mods(e)});
 });
 canvas.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+/* scrolling: the first step goes at once, what follows within 30 ms is summed and sent as one */
+var scrollSum = null, scrollTimer = null;
+function flushScroll(){
+  scrollTimer = null;
+  if (scrollSum){ send(scrollSum); scrollSum = null; scrollTimer = setTimeout(flushScroll, 30); }
+}
+function scrollPage(p, dx, dy){
+  if (!scrollSum) scrollSum = {t: 'wheel', x: p.x, y: p.y, dx: 0, dy: 0};
+  scrollSum.x = p.x; scrollSum.y = p.y; scrollSum.dx += dx; scrollSum.dy += dy;
+  if (!scrollTimer) flushScroll();
+}
 var tx = 0, ty = 0;
 canvas.addEventListener('touchstart', function(e){ var t = e.touches[0]; tx = t.clientX; ty = t.clientY; }, {passive: true});
 canvas.addEventListener('touchmove', function(e){ /* a finger drag scrolls the page */
   e.preventDefault(); var t = e.touches[0], p = pos(t);
-  send({t: 'wheel', x: p.x, y: p.y, dx: tx - t.clientX, dy: ty - t.clientY}); tx = t.clientX; ty = t.clientY;
+  scrollPage(p, tx - t.clientX, ty - t.clientY); tx = t.clientX; ty = t.clientY;
 }, {passive: false});
 var reverse = /Mac/.test(navigator.platform); /* macOS scrolls the other way here */
-var wheel = null;
-canvas.addEventListener('wheel', function(e){ /* wheel ticks are summed for 30 ms and sent as one */
-  e.preventDefault(); var p = pos(e);
-  if (!wheel){
-    wheel = {t: 'wheel', x: p.x, y: p.y, dx: 0, dy: 0};
-    setTimeout(function(){ send(wheel); wheel = null; }, 30);
-  }
-  wheel.x = p.x; wheel.y = p.y; wheel.dx += reverse ? -e.deltaX : e.deltaX; wheel.dy += reverse ? -e.deltaY : e.deltaY;
+canvas.addEventListener('wheel', function(e){
+  e.preventDefault(); scrollPage(pos(e), reverse ? -e.deltaX : e.deltaX, reverse ? -e.deltaY : e.deltaY);
 }, {passive: false});
 function keyMsg(e, k){
   var text = '';

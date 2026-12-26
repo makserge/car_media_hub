@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.16
+
+- **Downloads in the embedded browser are no longer cut off after three minutes.** The filtering proxy took the silence
+  of the browser during a download for an idle connection and closed it.
+- **Much smoother on phones and HiDPI screens.** Pictures sent while the page moves were all thrown away there and
+  replaced by separate screenshots, which repeated for ever, also on a page that did not change.
+- Fixed: resizing the window while the still picture was taken could leave the page at its old size (clicks missed).
+- **Less lag on slow links:** the viewer confirms each picture, and old ones are no longer queued. Moving pictures are
+  compressed more (the still picture stays lossless). Very large windows are rendered with a lower pixel ratio.
+- **Sharper picture** at 125 % / 150 % scaling, and emoji are shown.
+- Faster page loads inside a site (the cache is no longer switched off), and mouse and scrolling react at once.
+
 ## 0.0.15
 
 - **The embedded browser has three tabs** (was two), with three downloads at once (was two). The close button closes the
