@@ -110,6 +110,15 @@ configuration:
   vehicle_statistics_import:
     name: Fahrzeugverlauf in die Home-Assistant-Statistik importieren
     description: Importiert stündlich den gespeicherten Verlauf mit den ursprünglichen Zeitstempeln als Langzeitstatistik (IDs car_media_hub:vehicle_*), damit Statistik-Diagramme auch nachgetragene Werte zeigen. Braucht eine Home-Assistant-Version, die recorder/import_statistics von Add-ons annimmt; wird es abgelehnt, steht das im Log und das Add-on versucht es bis zum nächsten Start nicht mehr. Standard aus.
+  mpd_host:
+    name: MPD-Server
+    description: Adresse eines MPD-Servers, der die Bibliothek liest. Er liest sie neu ein, nachdem Musik hinzugefügt oder gelöscht wurde. Leer = ein laufendes MPD-Add-on wird selbst gefunden; off = nie.
+  mpd_port:
+    name: MPD-Port
+    description: Meist 6600.
+  mpd_password:
+    name: MPD-Passwort
+    description: Nur wenn der MPD-Server eines verlangt.
   charger_source_url:
     name: Adresse der Ladesäulenregister-CSV (optional)
     description: Direkte http(s)-Adresse der Ladesaeulenregister-CSV. Leer lassen, damit die neueste CSV automatisch auf der Seite der Bundesnetzagentur gesucht wird. Nur setzen, wenn die automatische Suche meldet, dass sich die Seite geändert hat.

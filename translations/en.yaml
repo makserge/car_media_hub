@@ -110,6 +110,15 @@ configuration:
   vehicle_statistics_import:
     name: Import vehicle history into Home Assistant statistics
     description: Hourly, import the stored vehicle history with its original time stamps as long-term statistics (ids car_media_hub:vehicle_*) so statistics-graph cards show back-filled data. Needs a Home Assistant version that accepts recorder/import_statistics from add-ons; if it is refused the add-on says so in its log and stops trying until its next start. Default off.
+  mpd_host:
+    name: MPD server
+    description: Address of an MPD server that reads the library. It is told to rescan after music was added or deleted. Empty = a running MPD add-on is found by itself; off = never.
+  mpd_port:
+    name: MPD port
+    description: Usually 6600.
+  mpd_password:
+    name: MPD password
+    description: Only if the MPD server asks for one.
   charger_source_url:
     name: Charger register CSV address (optional)
     description: Direct http(s) address of the Ladesaeulenregister CSV. Leave empty to find the newest CSV on the Bundesnetzagentur page automatically. Set it only when the automatic search reports that the page changed.

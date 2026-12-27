@@ -1,5 +1,5 @@
 name: Car Media and Trips
-version: "0.0.17"
+version: "0.0.18"
 slug: car_media_hub
 description: Watches an inbox and RSS feeds for new music, cleans it, adds what passes the checks to the library, serves the library to the car app and collects its trips and energy use.
 url: https://github.com/example/ha-car-media-hub
@@ -66,6 +66,9 @@ options:
   region_plain_cache_gb: 12
   charger_refresh_days: 7
   charger_source_url: ""
+  mpd_host: ""
+  mpd_port: 6600
+  mpd_password: ""
   vehicle_export_enabled: true
   vehicle_raw_days: 90
   vehicle_statistics_import: false
@@ -105,6 +108,9 @@ schema:
   region_plain_cache_gb: int(1,10000)
   charger_refresh_days: int(0,365)
   charger_source_url: str?
+  mpd_host: str?
+  mpd_port: port
+  mpd_password: password?
   vehicle_export_enabled: bool
   vehicle_raw_days: int(7,3650)
   vehicle_statistics_import: bool

@@ -23,6 +23,7 @@ from car_media_hub.diskspace import min_free_bytes
 from car_media_hub.build_info import build_info
 from car_media_hub.charger_refresh import ChargerRefresher
 from car_media_hub.map_updates import MapUpdateChecker
+from car_media_hub.mpd import MpdUpdater, find_addons
 from car_media_hub.regions import RegionManager
 from car_media_hub.pipeline import DEFAULT_REVIEW_URL, EVENT_DECISION, EVENT_MOBILE_ACTION, Controller
 from car_media_hub.sources import Source, build_sources, builtin_specs, load_plugins, load_sources_file
@@ -357,6 +358,9 @@ async def amain() -> None:
             except Exception:  # noqa: BLE001 - optional too
                 logger.exception("Starting the charger database refresh failed")
             sync_server = await start_sync(cfg, db, controller, regions)
+            mpd = MpdUpdater(cfg.mpd_host, cfg.mpd_port, cfg.mpd_password,
+                             find=lambda: find_addons(session, token))
+            controller.on_library_changed.append(mpd.library_changed)
 
             runner = web.AppRunner(create_app(controller, regions, chargers, map_updates), access_log=None)  # the UI polls api/status
             await runner.setup()

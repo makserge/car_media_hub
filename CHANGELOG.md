@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.18
+
+- **MPD is updated after library changes.** After music was added or deleted the add-on sends MPD `update`. A running MPD add-on
+  is found by itself; for an MPD elsewhere set `mpd_host`, or `off` to disable. Files changed in the library folder by other means (Samba, NAS) are not noticed.
+
 ## 0.0.17
 
 - **No more manual review.** Everything that comes in (inbox, RSS, browser downloads) is checked by the same rules and added

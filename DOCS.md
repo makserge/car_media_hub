@@ -102,6 +102,9 @@ refused when it would leave less than 1 GiB free (the release waits; the panel s
 | `vehicle_raw_days` | 90 | Raw vehicle samples are kept this many days (7-3650, but always at least 22 days, because the car app may still send rows it held back for up to 21 days); hourly minimum/mean/maximum are kept without limit. |
 | `vehicle_statistics_import` | false | Import the stored vehicle history hourly into Home Assistant's long-term statistics (`car_media_hub:vehicle_*`) with the original time stamps, for `statistics-graph` cards. Needs a Home Assistant version that lets add-ons call `recorder/import_statistics`; if it is refused the log says so and the add-on stops trying until its next start. |
 | `charger_source_url` | (empty) | Optional direct address of the Bundesnetzagentur Ladesaeulenregister CSV. Empty = the add-on finds the newest CSV link on the Bundesnetzagentur page. Set it when the Maps and data page says the landing page cannot be read or has changed (see *Troubleshooting the charger download*). |
+| `mpd_host` | (empty) | Empty = the add-on looks for a running MPD add-on by itself. Otherwise the address of an MPD server whose music folder contains `library_dir`; `off` = never. After music was added or deleted MPD is sent `update`. |
+| `mpd_port` | 6600 | Port of the MPD server. |
+| `mpd_password` | (empty) | MPD password, if the server asks for one (it needs the `control` permission). |
 
 ## Status bar and library
 

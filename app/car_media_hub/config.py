@@ -62,6 +62,9 @@ class Config:
     vehicle_raw_days: int = 90  # raw vehicle samples are kept this long (hourly aggregates stay)
     vehicle_statistics_import: bool = False  # import hourly statistics into Home Assistant (recorder/import_statistics)
     charger_source_url: str = ""  # direct address of the register CSV; "" = find it on the Bundesnetzagentur page
+    mpd_host: str = ""  # MPD server told to update after library changes; empty/auto = look for an add-on, off = none
+    mpd_port: int = 6600
+    mpd_password: str = ""
 
     @property
     def browser_profile_dir(self) -> Path:
@@ -402,6 +405,9 @@ def load_config(path: Path = Path("/data/options.json"), data_dir: Path | None =
         vehicle_raw_days=_int(raw, "vehicle_raw_days", 90, 7, 3650),
         vehicle_statistics_import=_bool(raw, "vehicle_statistics_import", False),
         charger_source_url=_http_url(raw, "charger_source_url"),
+        mpd_host=_str(raw, "mpd_host", ""),
+        mpd_port=_int(raw, "mpd_port", 6600, 1, 65535),
+        mpd_password=_str(raw, "mpd_password", ""),
     )
     if data_dir is not None:
         kwargs["data_dir"] = Path(data_dir)
