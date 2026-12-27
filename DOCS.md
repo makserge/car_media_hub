@@ -18,24 +18,27 @@
    release you deleted in the [Library section](#status-bar-and-library) is forgotten, so it can be
    imported again. A release folder deleted outside the Library section (Samba, File editor) is not:
    the release and its tracks stay known, so the same archive stays a duplicate.
+   An inbox entry is left where it is while it is not ready: a new empty folder, a zero-byte archive or one with a
+   `.part`, `.crdownload` or `.tmp` file beside it. When files are added to it during the import, it is not deleted
+   afterwards but looked at again.
 3. It is extracted/copied into the staging directory and cleaned:
-   - hidden files and folders (names starting with `.`) and `__MACOSX` folders are removed;
+   - hidden files and folders (names starting with `.`) and `__MACOSX` folders are removed; names with two or more leading
+     dots (`...And Justice for All`) and audio files with one (`.38 Special.mp3`) are kept;
    - files with Cyrillic in the file name (and, optionally, directory name) are removed;
    - audio files with Cyrillic in text tags are removed;
    - if any FLAC remains, all MP3 files are removed;
    - optionally all tags are stripped;
-   - empty folders are removed and a single wrapper folder (`Album/Album/...`) is collapsed;
+   - empty folders inside a release are removed and a single wrapper folder (`Album/Album/...`) is collapsed;
    - file and folder names are made safe for phones and FAT/exFAT cards (no `" * : < > ? |`,
      backslash or control characters, no leading/trailing dots or spaces, at most 240 bytes,
-     names that differ only in case get ` (2)`); renames are listed in the review card;
+     names that differ only in case get ` (2)`); renames are listed in the notification;
    - tracks already in your library, or repeated inside the release, are removed.
-4. If audio remains, the release becomes **pending** and you are notified (or it is approved at
-   once when the source has `auto_approve`). Otherwise it is marked empty.
-5. **Approve** moves the cleaned release to `library_dir` (every file gets the approval time as
-   its modification time, so the car app sees it as the newest music); **Decline** deletes it
-   (the record is kept so the same archive is never re-imported). A folder name that was used
-   before is never handed out again, even after you deleted that release (the new one becomes
-   `Album (2)`): sync clients keep files under an old path and would not pick up the new content.
+4. If audio remains, the cleaned release is moved to `library_dir` at once; nothing has to be approved. Every file gets that
+   time as its modification time, so the car app sees it as the newest music. Without audio the release is marked empty.
+5. When it cannot be moved now (not enough space, the library folder missing or unexpectedly empty), it stays in the list
+   **Waiting to be added** with the reason and is tried again after every scan; **Discard** deletes it. A folder name that was
+   used before is never handed out again, even after you deleted that release (the new one becomes `Album (2)`): sync
+   clients keep files under an old path and would not pick up the new content.
 
 Archives: zip and tar are extracted by the add-on itself, `.rar` with `bsdtar`
 (`libarchive-tools`) and `.7z` with `7z`. Every archive is checked first: no absolute paths, no
@@ -50,11 +53,11 @@ check. This includes an archive whose extracted size does not fit yet: it waits 
 hashed or downloaded again until that much is free, or for at most 2 days) instead of failing,
 and the status bar names it and the space it needs. Other releases go on meanwhile, also from the
 same source. Only an archive that could never fit on the disk fails. Downloads, staging and the library usually share the Home Assistant data
-disk (database, backups), so keep a comfortable margin. Approving a release **copies** it when staging
+disk (database, backups), so keep a comfortable margin. Adding a release **copies** it when staging
 and library are on different mounts (for example staging in `/share`; the
 default keeps both in `/media`, see [Folders](#folders)): it then briefly needs the release's size
 free a second time, until the staging copy is removed. The copy is
-refused when it would leave less than 1 GiB free (the release stays pending; the panel says
+refused when it would leave less than 1 GiB free (the release waits; the panel says
 *not enough free space*).
 
 ## Options
@@ -63,8 +66,8 @@ refused when it would leave less than 1 GiB free (the release stays pending; the
 |---|---|---|
 | `inbox_enabled` | true | Watch the inbox folder. |
 | `inbox_dir` | /share/car_media_hub/inbox | Drop archives or folders here. A folder of its own: everything in it is imported and then deleted (or moved to `_processed/`). Never `/share` or `/media` itself, and never a folder that contains or lies inside `library_dir` or `staging_dir` (the add-on refuses to start). |
-| `staging_dir` | /media/.car_media_hub/staging | Working area for downloads and releases awaiting a decision. Not `library_dir` itself; inside the library only under a hidden (dot) folder. The default sits on the same storage as the default library, so an approval is an instant move (see [Folders](#folders)). |
-| `library_dir` | /media/music | Destination of approved releases; the folder the sync API serves. |
+| `staging_dir` | /media/.car_media_hub/staging | Working area for downloads and releases being checked or waiting. Not `library_dir` itself; inside the library only under a hidden (dot) folder. The default sits on the same storage as the default library, so adding is an instant move (see [Folders](#folders)). |
+| `library_dir` | /media/music | Destination of the releases; the folder the sync API serves. |
 | `scan_interval` | 60 | Seconds between scans (10-86400). |
 | `settle_seconds` | 30 | Entry must be unchanged this long before processing. |
 | `duplicate_action` | delete | `delete` or `keep` an inbox entry that was already imported. |
@@ -73,8 +76,6 @@ refused when it would leave less than 1 GiB free (the release stays pending; the
 | `strip_all_tags` | false | Remove all tags from remaining audio files. |
 | `check_directory_names` | false | Also remove files under directories with Cyrillic names. |
 | `notify_service` | empty | Mobile notify service, e.g. `mobile_app_pixel_8` (without `notify.`). |
-| `pending_timeout_hours` | 0 | Decide automatically on releases pending longer than this (0 = never). |
-| `pending_timeout_action` | decline | What the timeout does: `decline` or `approve`. |
 | `log_level` | info | `debug`, `info`, `warning`, `error`. |
 | `max_release_size_mb` | 5000 | Largest release any download source (RSS, plugins) may fetch; larger ones are skipped or stopped. |
 | `min_free_space_gb` | 50 | Keep at least this much space free (decimals allowed, `0` = no check). See *Free space*. |
@@ -86,26 +87,31 @@ refused when it would leave less than 1 GiB free (the release stays pending; the
 | `rss_poll_minutes` | 1440 | Minutes between feed checks when `rss_check_time` is `interval` (5-10080). |
 | `rss_run_on_start` | true | Also check the feed right after the add-on starts. |
 | `rss_max_items_per_scan` | 10 | Feed items (releases) downloaded per check (1-1000); the rest wait for the next check. |
-| `rss_auto_approve` | false | Move cleaned RSS releases to the library without asking. |
 | `rss_allow_local_network` | false | Allow file links of the feed, and their redirects, to point into your own network. When off, such downloads are refused. `feed_url` itself may always be local. |
 | `browser_enabled` | false | Switch on the embedded browser (Chromium) of the Media page. **Off by default**: with it off, nothing browser-related starts (no Chromium, Xvfb or proxy) and feed items open in your own browser. See [Download in the add-on browser](#download-in-the-add-on-browser). |
 | `browser_allow_unsandboxed` | false | **Dangerous.** Without it the browser starts only when Chromium's own sandbox works in the container (on Home Assistant OS it usually does not, so the browser then stays off and says why). With it on, Chromium also runs without the sandbox: a browser exploit then reaches Home Assistant, other add-ons and your LAN directly, and the filter below does not stop it. See *Security of the browser*. |
 | `region_storage_dir` | /share/car_media_hub/regions | Folder of the offline map regions (one sub-folder per region). Must be below `/share`, `/media`, `/config` or `/data/regions` (`/data` otherwise and `/addon_config` are refused: `/data` is part of every add-on backup, `/addon_config` is not a mount inside the container; `regions/**` is excluded from add-on backups), not a mount root, and never the library, staging or inbox folder nor contain or lie inside one (the add-on refuses to start). See [Offline map regions](#offline-map-regions). |
-| `region_max_file_mb` | 8192 | Largest single region file for an upload or an import from a URL on the Regions page (1-200000). Uploads and imports also keep `min_free_space_gb` free (checked before, and every 64 MiB while streaming, also when the size is not stated) and are aborted below it. |
+| `region_max_file_mb` | 8192 | Largest single region file for an upload or an import from a URL on the Maps and data page (1-200000). Uploads and imports also keep `min_free_space_gb` free (checked before, and every 64 MiB while streaming, also when the size is not stated) and are aborted below it. |
 | `region_import_max_hours` | 6 | Overall time limit of one import from a URL, in hours (0-720, 0 = no limit). The partial download is kept and resumes. |
 | `region_store_compressed` | true | Store `routing.tar` and `places.sqlite` on the share only as gzip (`routing.tar.gz`, `places.sqlite.gz` in the region folder, described by `files.json`) and offer the stream in the catalogue as `transfer`, so the car app downloads the compressed file and unpacks it (the installed file is the same). Maps stay as they are; a file that gzip does not shrink below 95 % stays as it is. Plain files exist only briefly (upload, import, conversion). Off: files get a description but are not compressed. See [Unified region folder](#unified-region-folder-compressed-only-storage). |
 | `region_plain_on_demand` | true | An older car app asks for the plain `routing.tar` / `places.sqlite`: the add-on unpacks the stored file once into a temporary plain copy (`/share/car_media_hub/plain-cache/`) and serves it (`503 plain_preparing` + `Retry-After: 30` until it is ready). Off: such an app gets `503 plain_unavailable` ("update the app"). |
 | `region_plain_ttl_min` | 60 | A plain copy is deleted this many minutes after its last request (1-10080); also when the file is replaced or deleted and at every add-on start. |
 | `region_plain_cache_gb` | 12 | Upper limit of all plain copies together (1-10000 GB); the oldest go first, a file larger than the limit is not unpacked. |
-| `charger_refresh_days` | 7 | The add-on builds the charger database for the car app itself, this often (1-365 days; 0 = automatic refresh off, the **Refresh now** button on the Regions page still works). See [Charger database](#charger-database). |
+| `charger_refresh_days` | 7 | How often the add-on looks for a newer charger register and newer imported map files (1-365 days). It only looks: you download with **Download update** on the **Maps and data** page. 0 = no automatic check (the **Check for updates** button still works). See [Charger database](#charger-database). |
 | `vehicle_export_enabled` | true | Accept the vehicle values the car app sends to `POST /api/vehicle/samples` (needs `sync_enabled`), publish them as `sensor.car_media_hub_vehicle_*` and show them on the **Vehicle** page. See [Vehicle values](#vehicle-values). |
-| `vehicle_raw_days` | 90 | Raw vehicle samples are kept this many days (7-3650); hourly minimum/mean/maximum are kept without limit. |
+| `vehicle_raw_days` | 90 | Raw vehicle samples are kept this many days (7-3650, but always at least 22 days, because the car app may still send rows it held back for up to 21 days); hourly minimum/mean/maximum are kept without limit. |
 | `vehicle_statistics_import` | false | Import the stored vehicle history hourly into Home Assistant's long-term statistics (`car_media_hub:vehicle_*`) with the original time stamps, for `statistics-graph` cards. Needs a Home Assistant version that lets add-ons call `recorder/import_statistics`; if it is refused the log says so and the add-on stops trying until its next start. |
-| `charger_source_url` | (empty) | Optional direct address of the Bundesnetzagentur Ladesaeulenregister CSV. Empty = the add-on finds the newest CSV link on the Bundesnetzagentur page. Set it when the Regions page says the landing page cannot be read or has changed (see *Troubleshooting the charger download*). |
+| `charger_source_url` | (empty) | Optional direct address of the Bundesnetzagentur Ladesaeulenregister CSV. Empty = the add-on finds the newest CSV link on the Bundesnetzagentur page. Set it when the Maps and data page says the landing page cannot be read or has changed (see *Troubleshooting the charger download*). |
 
 ## Status bar and library
 
-The Ingress panel starts with a status bar:
+The **Media** page is compact: one line per entry, details (files, source, license, what was removed) behind an expander,
+long lists with **Show more**. At the very top, only when something waits, is **Waiting to be added** with the reason and
+**Discard**. Below it the status, browser downloads, **Recently added** and the **Library**, and beside them (first on a
+narrow screen) the **RSS feed**: opened items in violet, downloaded ones in green, the date of the last check, a title
+filter and All / New / Viewed / Downloaded.
+
+The status bar shows:
 
 - **Activity**: idle, checking a source, downloading (with a progress bar and **Stop**),
   processing or indexing. **Stop** ends the current download; the release is not counted as a
@@ -117,57 +123,25 @@ The Ingress panel starts with a status bar:
   (empty files and symbolic links are skipped silently and are not shown). While the API answers
   `503` (library missing, unreadable or unexpectedly empty) a warning says why, with **Confirm**.
 
-At the bottom, the **Library** section lists the top level of `library_dir` (it is listed again by itself when a release is
-approved or something is deleted) and lets you delete a release folder or file (after a confirmation). The car app then removes its copy on the next sync; cyp
+The **Library** section has a name filter and **Refresh**; it lists the top level of `library_dir` (it is listed again by itself when a release is
+added or something is deleted) and lets you delete a release folder or file (after a confirmation). The car app then removes its copy on the next sync; cyp
 keeps its copies. Deleting also makes Car Media and Trips forget that release (or just the deleted
 tracks), so the same archive can be imported again and its tracks no longer count as known. RSS
 still never downloads a known URL again.
 
-## Approving and declining
+## Notifications and events
 
-- **Ingress panel**: open *Car Media and Trips* in the sidebar and press Approve or Decline.
-- **Persistent notification**: each pending release creates a notification with a link to the panel.
-- **Mobile actionable notification**: set `notify_service` (for example `mobile_app_pixel_8`). The notification has Approve and Decline buttons; the add-on listens for the `mobile_app_notification_action` event with actions `MW_APPROVE_<id>` and `MW_DECLINE_<id>`.
-- **Custom event** `car_media_hub_decision` with data `{"id": "<release id>", "decision": "approve" | "decline"}`. Fire it from any automation, script or Developer Tools -> Events.
+Every added release creates a persistent notification with what was removed; with `notify_service` set (for example
+`mobile_app_pixel_8`) a short mobile notification is sent too. A release that has to wait is announced once with the reason.
 
-Example script that approves a release by id:
-
-```yaml
-script:
-  car_media_hub_approve:
-    fields:
-      release_id:
-        description: Release id (the part after car_media_hub_ in the notification id)
-    sequence:
-      - event: car_media_hub_decision
-        event_data:
-          id: "{{ release_id }}"
-          decision: approve
-```
-
-Example automation that declines every new release automatically when you are away, using the notification event:
-
-```yaml
-automation:
-  - alias: Decline Car Media and Trips releases at night
-    trigger:
-      - platform: event
-        event_type: mobile_app_notification_action
-        event_data:
-          action: MW_DECLINE_abc123def456
-    action:
-      - event: car_media_hub_decision
-        event_data:
-          id: abc123def456
-          decision: decline
-```
+The custom event `car_media_hub_decision` with data `{"id": "<release id>", "decision": "approve" | "decline"}` still works for a
+waiting release: `decline` discards it, `approve` tries to add it now.
 
 ## RSS source
 
 Set `rss_feed_url` to an RSS 2.0 or Atom feed (http or https) and every new feed item becomes one
 release: its files are downloaded into `staging_dir/_downloads/rss/`, extracted and cleaned like
-any other release, and then wait for your approval (or go straight to the library with
-`rss_auto_approve: true`). The release is named after the item title, so approved items land in
+any other release, and then go to the library. The release is named after the item title, so items land in
 `library_dir/<item title>/`.
 
 When the feed is checked:
@@ -177,6 +151,9 @@ When the feed is checked:
   value);
 - right after start when `rss_run_on_start` is on;
 - when you press **Check now** in the status bar.
+
+When the feed cannot be read, it is tried again after 5, 15 and then every 60 minutes (never later than the normal
+schedule). An item that does not fit on the disk waits without blocking the items after it.
 
 Each item is one release, identified by its `guid` (Atom: `id`), else its link, else its first
 enclosure. Some feeds give every item the same link (the show's home page) and no guid: items that
@@ -204,12 +181,12 @@ More feeds: add RSS sources to `/config/sources.json` (each with its own `name`;
 ```json
 [
   {"type": "rss", "name": "psy", "feed_url": "https://example.com/psy/feed/",
-   "check_time": "04:30", "auto_approve": true}
+   "check_time": "04:30"}
 ]
 ```
 
 Settings of an `rss` source: `feed_url` (required), plus the common `name`, `check_time`, `poll_minutes` (1440),
-`run_on_start` (true), `max_items_per_scan` (10) and `auto_approve` (false).
+`run_on_start` (true), `max_items_per_scan` (10).
 
 ### Which links are downloaded
 
@@ -227,7 +204,7 @@ Some sites hide the file behind several pages (a button, a form, a waiting page,
 not click through them by itself; it gives you a browser of its own for that. It is **off by default**: set
 `browser_enabled: true` and restart the add-on first. Read *Security of the browser* below before you do.
 
-1. On the **Media** page open the **RSS feed** block (every item of the feed; the ones whose download is complete are marked **done**) and
+1. On the **Media** page open the **RSS feed** block (every item of the feed; opened ones are violet, the ones whose download is complete are green and marked **downloaded**) and
    click an item's title. The page opens in a live Chromium that runs inside the add-on: you see it as a picture
    and click and type into it. The arrow next to a title opens the same page in your own browser instead.
 2. Do the steps of the site. A download is accepted only right after your own click, key press or opened address
@@ -236,9 +213,22 @@ not click through them by itself; it gives you a browser of its own for that. It
    *blocked*. Opening a feed item or reloading is not a click. Accepted files are saved in a private folder, not in your inbox.
 3. When the download is complete the add-on copies it to its own *browser* inbox (`/data/browser-downloads`, not
    shared), which picks it up after `settle_seconds`, extracts it, cleans it and
-   shows it on the **Media** page for approval. Releases from the browser are **never approved automatically**:
-   neither `rss_auto_approve` nor `pending_timeout_action: approve` applies to them; you decide. The downloads of the open page are listed
-   under the picture, and the item is marked **done** by itself when a file has arrived (opening an item does not mark it).
+   adds it to the library like any other release. Only files whose download you started are accepted (see above), and only
+   audio survives the cleaning. The downloads of the open page are listed
+   under the picture, and the item is marked **downloaded** by itself when a file has arrived (opening an item does not mark it).
+   **Unfinished downloads.** A download that gets no data for two minutes is continued by the add-on itself from where it
+   stopped, with the cookies of the embedded browser; after a lost connection it tries again with growing pauses. This needs a server
+   that supports it: the add-on asks for a little of what it already has and compares it, and when the server cannot
+   continue or serves another file, the download is left as it is and its line says why. **Stop** keeps what was
+   downloaded, also over a restart of the add-on (it is then listed as *paused*):
+   - **Resume** continues it. When the link is no longer valid, start the download again on its site: a download of the
+     same size with the same content continues the paused one instead of starting at zero. After a restart of the
+     add-on a site may ask you to log in again first.
+   - **Unpack what is there** adds the complete files of an unfinished zip, rar or tar archive to the library as
+     `<name> (incomplete)`; the file at the cut is left out. A 7z archive has its table of contents at the end and cannot
+     be unpacked in part. The piece stays until you delete it.
+   - **Delete** removes the piece. A piece that got no data for **30 days** is deleted by itself; with less than 2 GB of free disk
+     space the oldest ones go earlier. Pieces are in `/data/browser-partial` and not part of backups.
 4. The browser stops by itself ten minutes after you leave the page (not while a download runs). Cookies are kept
    in `/data/browser-profile`, so a site you logged in to remembers you. Every click on a feed item or typed address
    empties the cache first, so the page is loaded again; links followed inside a site may reuse what was just loaded.
@@ -372,7 +362,7 @@ wrapper (which sources files below `HOME`); if only the wrapper exists, `HOME` i
 ### Chromium
 
 Chromium (about 150-250 MB) is installed in the image from Debian's packages (`chromium`, `xvfb`, `fonts-freefont-ttf`,
-`fonts-liberation`, for `amd64` and `aarch64`), so the browser works out of the box; nothing is downloaded at run time. The first
+`fonts-liberation`, `fonts-noto-color-emoji`, for `amd64` and `aarch64`), so the browser works out of the box; nothing is downloaded at run time. The first
 build takes a few minutes and the image is larger. If the viewer says that Chromium is not installed, the image is an old or incomplete
 build, or one made with another Dockerfile: update or rebuild the add-on and read the apt step of the build log. With `xvfb` (installed too) Chromium runs on a virtual screen as a normal, not
 headless, browser; this passes the human checks of sites such as Cloudflare more often, but not always: they also
@@ -395,7 +385,7 @@ directly).
   then); anything else sends the whole file. The ETag is the safe choice. Parallel range requests of one file are fine.
 - Streams: one client (by address) may run up to 8 file or probe streams at once, the add-on 16 in total; above that the answer is `503` with
   `Retry-After: 2` and the body `{"error":"busy"}` (not to be confused with the `503` of an unavailable library, which carries
-  `Retry-After: 300`). Every file response carries `X-Max-Streams: 8` (the per-client limit) so a client can size its worker pool.
+  `Retry-After: 300`). The listing and every file response carry `X-Max-Streams: 8` (the per-client limit) so a client can size its worker pool.
   A stream that has accepted no data for 30 s (a car that fell asleep) is cancelled and its slot goes to the next request, at once; the same
   holds for a connection that is already closing. Progress is counted per 256 KiB, so a slow but moving connection (above about 8 KB/s) is
   never taken for stalled. When the add-on is at the total limit and one client holds at least two streams more than the asking one, that
@@ -414,7 +404,7 @@ directly).
   within 30 s plus the time of one rebuild, and never later than about 2 minutes. A cheap check (modification times of the library folder
   and its first-level folders, at most every 5 s) makes changes made directly in those folders visible within the 30 s as well, by
   rebuilding at once; changes deeper in the tree are picked up at the 30 s mark. New files stay hidden for 60 s after they appeared (the
-  copy must finish). An approval or deletion through the add-on invalidates the listing at once, and a file that is asked for but not listed
+  copy must finish). Adding or deleting through the add-on invalidates the listing at once, and a file that is asked for but not listed
   is looked for again (at most every 5 s).
 - Every request needs `Authorization: Bearer <sync_token>`; without it the answer is 401.
 
@@ -432,7 +422,7 @@ in case or Unicode form (and keeps exactly the same files) is still listed under
 the phone neither deletes nor duplicates it. A deleted folder with no twin is forgotten: if you later
 add a folder of the same name in another case, reuse the exact old spelling, or the phone may keep a
 duplicate. Empty (0-byte) files and symbolic links
-are also left out, without a message. A newly approved release appears in the list after about 1-2
+are also left out, without a message. A newly added release appears in the list after about 1-2
 minutes.
 
 **Missing library.** The add-on does not create `library_dir` when it starts. While the folder is
@@ -444,9 +434,9 @@ either (the Log names it), because that would create the library. While the sync
 and `staging_dir` lies inside the missing `library_dir`, nothing is downloaded or imported either (the
 status bar and the *library unavailable* notification say why) until the folder exists or you press
 **Confirm**. The default layout keeps staging outside the library
-(`/media/.car_media_hub/staging`). While the sync API is enabled, an approval does not create a missing `library_dir` either: the
-release stays pending and a persistent notification says why, until you create the folder or press
-**Confirm** in the status bar (then the next approval creates it). The status bar shows this
+(`/media/.car_media_hub/staging`). While the sync API is enabled, adding does not create a missing `library_dir` either: the
+release waits and a persistent notification says why, until you create the folder or press
+**Confirm** in the status bar (then the next release added creates it). The status bar shows this
 reason and the **Confirm** button even when the sync API is off or not listening. **Confirm**
 is offered only where it can help (a missing, new or deliberately empty folder), not for a folder that
 cannot be read: restore access to the storage instead, and everything resumes by itself.
@@ -456,11 +446,11 @@ mounted) although it had files, the API answers 503 instead of an empty list, so
 not delete its music. The guard is only lifted when deletions in the Library section left the
 library with nothing to list, or when you press **Confirm**; after a partial deletion it stays armed.
 The status bar shows *library unexpectedly empty* while it holds; press **Confirm** if the library
-really is meant to be empty. Approvals wait while the library looks missing or unexpectedly empty (a
-persistent notification *library unavailable* says so), because one approved release in an empty
+really is meant to be empty. Releases wait to be added while the library looks missing or unexpectedly empty (a
+persistent notification *library unavailable* says so), because one release added to an empty
 mount point would turn the 503 into a short list and the car app would delete everything else. This
 also holds with the sync API turned off, once it has published something: the status bar then shows
-the reason and **Confirm** on its own (*Approvals are on hold: ...*).
+the reason and **Confirm** on its own (*Adding to the library is on hold: ...*).
 
 The traffic is plain HTTP, so the token is only protected on your home network. Use a reverse
 proxy with HTTPS for access from outside.
@@ -510,6 +500,22 @@ Home Assistant records long-term statistics), on the **Vehicle** page with one h
 `vehicle_statistics_import`, as statistics with their original time stamps. A ready-made dashboard is
 `docs/lovelace-vehicle.yaml` (also copied to `/share/car_media_hub/lovelace-vehicle.yaml` at start). Contract,
 examples and the details of publishing and retention: `docs/VEHICLE_API.md`.
+
+The **Vehicle** page opens with the shortest range that has data and says when the last value came; signals without data
+in the range take one line. Charge state and drive state are shown as text. The sensors of values that still matter when the
+car is parked (SoC, range, odometer, energy, 12 V, temperatures) keep the last value, also from a late upload; the attribute
+`last_sample` says how old it is. Momentary ones (speed, power, current, voltages, states) become `unavailable` after 15 minutes.
+
+**What you have to do in the car app.** The add-on only receives; without these steps the page stays empty:
+
+1. Install a current build of the car app (older ones have no vehicle export).
+2. In its Home Assistant sync settings enter the address with port 8100 and the `sync_token`, then switch on
+   **Send vehicle values to Home Assistant**.
+3. Set up the vehicle adapter in the app.
+4. Drive or charge with the **Vehicle** screen open in the app: the car is asked for values only while it is open (or during
+   an EV trip).
+5. Let the device join an unmetered network that reaches Home Assistant, for example the home Wi-Fi. The app uploads when it
+   joins the Wi-Fi and otherwise every few hours.
 
 All Home Assistant sensors of the add-on are published again every 10 minutes and when Home Assistant has started,
 so a Home Assistant restart no longer needs an add-on restart.
@@ -578,7 +584,7 @@ folders are what the car app reads from a USB stick (see [Unified region folder]
     map.pmtiles       PMTiles v3 map (planetiler, OpenMapTiles), stored as it is
     routing.tar.gz    Valhalla tile extract, gzip (or routing.tar.gz.001, .002 ... when it would pass 4 GiB - 1)
     places.sqlite.gz  address and place database, gzip
-    want.json         written by the add-on (Regions page): wanted, wantedAt, wantedBy, removeRequested, removeAt (do not edit)
+    want.json         written by the add-on (Maps and data page): wanted, wantedAt, wantedBy, removeRequested, removeAt (do not edit)
     .store-cache.json add-on private: hashes of plain files not stored yet, "verified" records (ignored when the folder is copied)
 ```
 
@@ -615,9 +621,9 @@ has a map. `manifest.json` example:
   is `503` while `region_storage_dir` cannot be read.
 - **Install / remove requests (pull model).** The phone or car box cannot be reached from Home Assistant, so the owner's wish is
   published in the catalogue and the app acts on it when it checks in. Every catalogue region has two booleans:
-  `"install": true` after **Install on car app** was pressed on the Regions page (only while the region is `ready`: a region
+  `"install": true` after **Install on car app** was pressed on the Maps and data page (only while the region is `ready`: a region
   that is still hashing is offered when its hashes are known) and `"remove": true` after **Remove from car app** (cleared when
-  every known device reported the region `absent` or `removed` after the request, else after 30 days; choosing install again
+  every known device reported the region `absent` or `removed` after the request (`absent` does not count while the catalogue offers no files for the region: the app cannot see it then), else after 30 days; choosing install again
   cancels it). Both are `false` otherwise; old clients ignore the fields. A client installs what has `install: true` and removes
   what has `remove: true`; it must not delete a region merely because `install` is `false`.
   `installRevision` and `removeRevision` (strings, additive) identify the request: `installRevision` is the `wantedAt` time of the
@@ -636,7 +642,7 @@ has a map. `manifest.json` example:
   An install request never expires because a device is silent (devices are only forgotten after 90 days; the request stays).
   A region that gets a new file kind by an upload or import right now has `"state": "updating"`, `"updating": [{"kind"}]`,
   `files: []` and `install: false` (like `hashing`); a file that is replaced stays listed and served until the atomic rename.
-- `POST /api/regions/devices/report` (bearer token, `Content-Type: application/json`, body at most 8 KB; answers `{"ok": true}`,
+- `POST /api/regions/devices/report` (bearer token, `Content-Type: application/json`, body at most 64 KB (8 KB up to 0.0.16); answers `{"ok": true}`,
   `400` bad content, `413` too large, `415` wrong type, `429` more than 20 devices) lets an app say what it has. Body:
 
   ```json
@@ -649,13 +655,17 @@ has a map. `manifest.json` example:
   most 100 regions per report. Per region `id` (valid region id), `state` (`installed`, `downloading`, `queued`, `failed`,
   `removed`, `absent`; `paused`/`interrupted` (stored as `paused`) and `cancelled` are accepted too), `version`, `progress`
   (0-100), `message` (at most 200 characters, truncated), `bytesDone`, `bytesTotal`
-  (whole numbers); wrong types or an unknown `state` give `400`. The add-on keeps the largest byte count a device reported for a
-  region, so a `queued` or network-`failed` report after a wake-up (which carries no byte counts) still shows how far it got. A report replaces the previous one of the device, so list every
+  (whole numbers); wrong types or an unknown `state` give `400`. Optional per region:
+  `"files": {"map": "<16 hex>", "routing": "...", "places": "..."}`, the first 16 hex digits of the SHA-256 of each installed
+  (plain) file. An installed region with a prefix that differs from the catalogue's `sha256` is `outdated` ("older file" on the
+  page) and not `current`, even if the version is the same; without `files`, or while a hash is still being computed, only the
+  version counts. The add-on keeps the largest byte count a device reported for a
+  region, so a `queued` or network-`failed` report after a wake-up (which carries no byte counts) still shows how far it got. A report replaces the previous one of the device (with `"truncated": true` the regions it leaves out keep their earlier entry), so list every
   region of the catalogue the app knows (`absent` for those it does not have). Devices are stored one file each
   (atomic writes), at most 20, and dropped after 90 days without a report.
 - `GET /api/regions/devices` (bearer token) returns `{"devices": [{"deviceId", "name", "appVersion", "lastSeen", "ageSeconds",
   "running", "queue": [{"id", "position"}], "regions": [{"id", "state", "phase", "version", "progress", "message", "bytesDone",
-  "bytesTotal", "doneBytes", "totalBytes", "ageSeconds", "queuePosition", "cancelAcknowledged", "updatedAt"}]}]}` for tooling.
+  "bytesTotal", "doneBytes", "totalBytes", "ageSeconds", "queuePosition", "cancelAcknowledged", "updatedAt", "current", "outdated"}]}]}` for tooling.
   `state` is what the app reported; `phase` is what to show: `paused` for a `downloading` report that is older than 3 minutes (the car
   is asleep) or a `failed` report with a connection-type message ("Connection lost", "HTTP 5xx", "Queued until Wi-Fi") from an app that
   made progress, and `cancelled` for a region whose install the owner cancelled (`cancelAcknowledged` once the device reported
@@ -683,7 +693,7 @@ has a map. `manifest.json` example:
   repeats it). A wanted region installed in an older version than the catalogue is "update pending" (`updatePending`, with a queue
   position among the pending ones); `current` tells per device region whether the installed version is the catalogue's. A device with
   nothing pending says "no installs pending".
-  **Which code runs.** The Regions page ends with a grey line `build <id> · started <time> · v<version>`, and `/regions/api/list` and
+  **Which code runs.** The Maps and data page ends with a grey line `build <id> · started <time> · v<version>`, and `/regions/api/list` and
   `/api/regions/devices` carry the same as a top-level `build: {id, started, version}`; the add-on logs `car_media_hub build <id>` at
   start. `id` is the first 10 hex characters of the SHA-256 over every `*.py` file below `app/car_media_hub` (sorted by relative path;
   per file: the path, a zero byte, the bytes, a zero byte). `python tools/addon_build_id.py <path>/app/car_media_hub` prints the id of
@@ -719,7 +729,8 @@ has a map. `manifest.json` example:
 
 The folder of a region on the share is the same layout the car app reads from a USB stick: copy the contents of
 `/share/car_media_hub/regions` to `<stick>/Android/data/<appId>/files/carnav-update/` (or back) with Explorer or `cp -r`, no tool
-needed (the app ignores `want.json`, `.devices`, temp files and `.store-cache.json`). `tools/make_usb_pack.py` of the project builds
+needed (the app ignores `want.json`, `.devices`, temp files and `.store-cache.json`; leave out `.sources` and `.import-queue.json`,
+which hold import addresses and possibly tokens). `tools/make_usb_pack.py` of the project builds
 the same folders on a PC. There is no `MANIFEST.json` any more.
 
 **`files.json` (layout 1)** describes every file by its plain size and SHA-256 and by its stored form:
@@ -740,7 +751,7 @@ the same folders on a PC. There is no `MANIFEST.json` any more.
 - **FAT32.** A stored object of at most 4 GiB - 1 is ONE file. A bigger one is cut into parts of 2 GiB named `<stored name>.001`,
   `.002` ... (up to 999; a single file is never numbered), on the share as well as on a stick, so the same folder fits a FAT32 stick.
   Manual recovery: `cat routing.tar.gz.* | gunzip > routing.tar`.
-- **Validation.** A bad entry makes that one file unusable and shows a problem text on the Regions page, never a crash; a layout other than
+- **Validation.** A bad entry makes that one file unusable and shows a problem text on the Maps and data page, never a crash; a layout other than
   1 ignores the folder's files with the text "update the add-on". Unknown keys are ignored.
 - **Copy in.** A folder copied into the share is adopted: its files are listed only when every part exists with the recorded size
   (else the page says "incomplete (copy in progress?)"), and after 30 seconds without change the verify job checks, one file at a time:
@@ -752,7 +763,7 @@ the same folders on a PC. There is no `MANIFEST.json` any more.
   it: gzip streamed into temporary parts (`.store-<kind>-<hex>.NNN.part`), the result verified against the plain SHA-256, the parts renamed,
   `files.json` written, and only then the plain file deleted (a crash leaves the plain file, and it is deleted at the next scan when it
   equals a verified stored copy). It needs about 60 % of the plain size plus `min_free_space_gb` free. Replacing a file deletes the old
-  stored parts after the new description is written; deleting a file on the Regions page removes its parts, entry and plain copy.
+  stored parts after the new description is written; deleting a file on the Maps and data page removes its parts, entry and plain copy.
 - **One-time conversion.** At the first start of this version the same worker converts the plain files that earlier versions left: the
   old hash cache `files.json` provides the hashes, an existing `routing.tar.gz` / `places.sqlite.gz` with its `transfer.json` is reused as
   the stored object after a check against the plain hash (nothing is compressed twice), `transfer.json` is deleted. Nothing has to be run
@@ -772,7 +783,7 @@ the same folders on a PC. There is no `MANIFEST.json` any more.
 - **Routing groups in the folder.** The routing file of a group lives once, in the provider's folder (the first region by id whose manifest
   has the `routingGroup` and a `routing.tar` entry); the other members only carry the same `routingGroup`. A second folder of the group
   that also has a routing entry is ignored.
-- **Disk.** Stored routing and places take about 30-50 % of their plain size (a places file measured 29 %: 50.5 MB -> 15.1 MB). The Regions
+- **Disk.** Stored routing and places take about 30-50 % of their plain size (a places file measured 29 %: 50.5 MB -> 15.1 MB). The **Maps and data**
   page shows per file `stored gzip 15.1 MB (plain 50.5 MB)`, the number of parts, `storing 40%`, `checking 60%` and the plain copy state.
 - **Plain copies for older apps** (`region_plain_on_demand`) are the only plain files; they live in `/share/car_media_hub/plain-cache/`, one at
   a time is unpacked, and they are deleted after `region_plain_ttl_min` minutes without a request, when the file changes, at the add-on
@@ -782,9 +793,20 @@ the same folders on a PC. There is no `MANIFEST.json` any more.
 - Chargers: `.resources/chargers/` gets a layout-1 `files.json` (identity entries, kind `chargers`) whenever the add-on builds the database
   or the manifest is read, so a copy of that folder on a stick can be verified. Chargers stay plain.
 
-### The Regions page
+### The Maps and data page
 
-The **Regions** button (next to **Trips**) lists the regions with sizes, hash state and version and lets you:
+The **Maps and data** button lists the regions in a table, one line per region: name (hover for both names and the
+version), routing group, size, which of the three files are there (**M** map, **R** routing, **P** places; a missing one is
+struck through), a short state (**✓** on the car, **queued**, a percentage, **failed**, **!** for a problem), and the quick
+buttons **Install** / **Cancel**, **Remove** (from the car app) and **Update**. A click on a column head sorts by that column
+and a second click turns the order (the page remembers it in the browser; at first the table is sorted by routing group,
+then by name). A click on a row opens its files and, under them,
+**Import from URL**, **Edit details** and **Delete region**. From 6 regions there are a filter
+box (name, id or routing group) and the chips **All**, **On the car**, **In progress**, **Updates**, **Needs attention**
+and **Not on the car**, each with its count. In a narrow window the group and then the file column are left out.
+**Check for
+updates** looks for newer imported map files and a newer charger register without downloading; **Download update**
+downloads. The page lets you:
 
 - **create** and **delete** a region and **edit** its name, bounds, version, source, license and routing group;
 - **upload** a file (a streamed upload into a temporary file in the same folder, checked and renamed atomically; the header
@@ -801,7 +823,7 @@ The **Regions** button (next to **Trips**) lists the regions with sizes, hash st
   is cut off by a lost connection resumes after a pause (5 s up to 5 min) without a click, and a part is cut back to its last fsynced
   length before it resumes. A cancelled import does not come back. The SHA-256 computed while streaming is stored at once. Partial imports and unfinished uploads are listed under
   the region with a **Discard** button and are deleted automatically after 24 hours (at start and on every rescan);
-- press **Install all** to request every region with a map at once (the car app installs one after the other in this order);
+- press **Install all** to request every region with a map at once (the car app installs one after the other, ordered by region id);
 - press **Install on car app** (becomes **Cancel install**) per region: the car app installs it the next time it checks in, no
   clicking in the app is needed; **Remove from car app** (with a confirmation) makes the app delete it again (the files stay on
   the add-on). Under each region a line per known device shows `installed <version>`, `downloading 43 %`, `queued`,
@@ -815,20 +837,25 @@ header (CSRF protection). Uploads and imports never leave a half-written file un
 
 ### Charger database
 
-The EV trip planner of the car app needs a charger database. The add-on builds it by itself: every `charger_refresh_days` days (default 7;
-the first build starts about 2 minutes after the add-on starts when there is none yet) it downloads the Bundesnetzagentur
-Ladesaeulenregister CSV (CC BY 4.0, about 55 MB, streamed to a temp file), converts it in a worker thread (only "In Betrieb" sites with a
+The EV trip planner of the car app needs a charger database. The add-on builds it on request. Every `charger_refresh_days` days (default 7; the first check about 2 minutes after
+the start) it only looks whether there is a newer register, and says so in a notification and on the **Maps and data** page. When
+you press **Download** / **Download update** it downloads the Bundesnetzagentur Ladesaeulenregister CSV (CC BY 4.0, about 55 MB, streamed to a temp file), converts it in a worker thread (only "In Betrieb" sites with a
 position in Germany and a power value; the same converter and the same SQLite schema as `tools/build_charger_db.py` of the app repo),
 checks the result (schema, integrity, at least 20000 sites, not below 60 % of the current file) and replaces
-`<region_storage_dir>/.resources/chargers/chargers-de.sqlite` atomically. On any failure the old file stays and the Regions page shows the
+`<region_storage_dir>/.resources/chargers/chargers-de.sqlite` atomically. On any failure the old file stays and the Maps and data page shows the
 reason. The sync API (`GET /api/resources/manifest`, `GET /api/resources/files/chargers/<name>`, same token) lists the file with its
 SHA-256 (the file response carries it as strong `ETag`, supports one byte range and is sent with `sendfile`; the hash is cached by size, modification time, inode and ctime of the file,
-never recomputed per request; a file replaced with the same size and a preserved modification time is still noticed); the car app checks it weekly and downloads it when the hash changed. A register with the same date as the current database does
+never recomputed per request; a file replaced with the same size and a preserved modification time is still noticed); the car app checks it once a week, or at once with **Check now** on its Regions screen. It downloads only its first database by itself; a newer one is offered there and waits for the button. A register with the same date as the current database does
 not replace it (the hash and the app's download stay the same).
 
-On the **Regions** page the line **Charger database** shows the last successful update (time, number of charge points, date of the register),
-the next automatic run and the last error, and **Refresh now** starts a run at once (only one build runs at a time). Messages you may see:
-"no connection to the source (is the add-on online?) - ..." (see *Troubleshooting* below; retried after 15 minutes, after further failures every 6 hours), "the source changed its format ..."
+On the **Maps and data** page the line **Charger database** shows the last successful update (time, number of charge points, date of the register),
+the last check and the last error; **Download** / **Download update** starts a run at once (only one build runs at a time). Nothing is downloaded by itself. Map files that were
+imported from an address are checked on the same schedule: a newer file shows **Update available** with **Download update**.
+Uploaded or copied files have no address and cannot be checked; this includes everything imported with 0.0.16 or earlier,
+because the address was not kept then (import such a file once more). The addresses are stored in the `.sources` folder of
+the regions folder, which may hold tokens: keep it private. A failed check is tried again after 15 minutes, then every
+6 hours. Messages you may see:
+"no connection to the source (is the add-on online?) - ..." (see *Troubleshooting* below; a failed download is not repeated by itself), "the source changed its format ..."
 or "no register CSV link found ..." (the Bundesnetzagentur changed the file or the page: set `charger_source_url` to the CSV address, or build
 the file by hand with `tools/build_charger_db.py` and copy it to the folder above), "refused as probably broken" (the new file was much smaller
 than the current one). Memory use is small (rows are inserted in batches; about 20 MB of disk for the result, 55 MB temporarily for the
@@ -838,10 +865,10 @@ download, in `.resources/tmp/`). A file you copy there by hand with another name
 the attempt and the exception class, for example `no connection to the source (is the add-on online?) - landing page
 (www.bundesnetzagentur.de) failed after 95.3 s, 0 bytes received (attempt 3 of 3): SocketTimeoutError: Timeout on reading data from socket`.
 The steps are *landing page* (the Bundesnetzagentur page that links to the CSV), *CSV download*, *convert* and *validate*; the same text
-is in the add-on log at WARNING level, and while a run is active the Regions line shows the step, host, attempt and MB received.
+is in the add-on log at WARNING level, and while a run is active the Charger database line shows the step, host, attempt and MB received.
 A timeout while reading means the host connected but the other side sent nothing (a firewall, a proxy, a broken IPv6 route or the
 Bundesnetzagentur site blocking the request); it is not a problem with the file. The add-on already uses IPv4 only and a browser-like
-User-Agent, retries each HTTP step 3 times (pauses of 5 s and 20 s), retries a failed run after 15 minutes (later failures after 6 hours),
+User-Agent, retries each HTTP step 3 times (pauses of 5 s and 20 s), does not repeat a failed download (press the button again; only the check for a newer register is retried),
 and, when the landing page cannot be used, falls back to the address found in the last successful run and then to the dated file name
 (`.../Ladesaeulenregister_BNetzA_<YYYY-MM-DD>.csv`, the last 60 days, newest first). If it still fails, open the CSV address in a browser
 (copy the current link from the Bundesnetzagentur page "Ladesaeulenkarte") and enter it in the option `charger_source_url`: the add-on then
@@ -880,7 +907,7 @@ Assistant sidebar: click **Car Media and Trips** (if the panel is not shown, go 
 *Settings > Add-ons > Car Media and Trips* and switch on **Show in sidebar**), then choose
 **Trips** in the navigation at the top of the page.
 
-- **Cards**: number of trips, total km, total kWh, average kWh/100 km (energy over the km of the trips
+- **Totals** (one strip): number of trips, total km, total kWh, average kWh/100 km (energy over the km of the trips
   that have energy) and the last 30 days.
 - **Overview map**: all trips of the selected month (or all trips) on one map, like the GPS logger.
   A trip with an uploaded track is drawn as a line, otherwise as a dashed straight line between start
@@ -888,12 +915,14 @@ Assistant sidebar: click **Car Media and Trips** (if the panel is not shown, go 
   Click or tap a line to see date, distance, duration, consumption and a **Details** link. Hovering a
   row of the list highlights the trip on the map, clicking a row zooms to it. To stay light, the newest
   200 trips keep their full track and older ones are thinned to about 40 points.
-- **Consumption chart**: kWh/100 km of the last 20 trips (plain SVG).
+- **Consumption chart**: kWh/100 km of the last 20 trips (plain SVG), collapsed until you open it; the map can be collapsed too.
 - **List**: newest first, 50 per page, month filter, SOC start to end, source (sources such as
   `e2e-test` or `mock` get a *test* badge). Times are shown in the browser's time zone.
 - **Trip page**: all facts, a route map and a **Delete trip** button (asks for confirmation; the trip
-  and its samples are removed). When no track was uploaded the page says so: enable
-  *Include route track* in the car app.
+  and its samples are removed and the Home Assistant sensors are updated). When no track was uploaded the page says so: enable
+  *Include the driven route* in the car app (it then also sends the routes of up to 200 trips uploaded without one).
+- **Estimated end values**: when the car sent no live data at the end of a trip, SOC, energy and consumption are marked *est.*
+  (in the list too) and the trip page says how old the values are. The CSV has them as `end_estimated` and `end_age_s`.
 - **CSV**: `CSV` downloads all trips, one row per trip, UTF-8 with BOM, separated by semicolons;
   `CSV (1,5)` uses a decimal comma for German Excel.
 
@@ -953,14 +982,14 @@ class MySite(RemoteSource):
 ```
 
 - `RemoteRelease(id, title, meta)`: `meta` is copied to the release report; `url`, `license` and
-  `creator` are shown in the review UI. `list_files` may update `release.title`/`release.meta`.
+  `creator` are shown in the details of the release on the Media page. `list_files` may update `release.title`/`release.meta`.
 - `RemoteFile(name, url, size, checksum, checksum_algo)`: `name` is a relative path (unsafe names
   are rejected); `size` and the checksum (`sha1`, `md5` or `sha256`) are optional but recommended.
 - Override `select_file(f)` to change which files are downloaded (default: audio files and archives).
 - Settings: every key of a spec except `type` is available as `self.settings`; the base class reads
   `name` (letters, digits, `_ . -`; needed when a type is used twice), `poll_minutes` (default 60),
   `check_time` (`HH:MM`, daily check instead of the interval), `run_on_start` (default true),
-  `max_items_per_scan` (default 3) and `auto_approve` (default false). Validate your own settings in
+  `max_items_per_scan` (default 3). Validate your own settings in
   `__init__` and raise `ValueError` - the source is then skipped with an error in the log.
 - Use `self.http.get_json(...)` for API calls (User-Agent, retries) and raise nothing special on
   failures; one failing release never stops the others. Free-space checks, the Stop button,
@@ -1000,14 +1029,14 @@ missing (see *Missing library*), so prefer a sibling folder such as the default 
 `/share` and `/media` are separate mounts (of the same data disk), and a file cannot be renamed
 from one to the other. The default `staging_dir`, `/media/.car_media_hub/staging`, is therefore on
 the library's mount but outside `library_dir` (a dot folder: hidden in the media browser and never
-served by the sync API), so an approval is an instant rename that needs no extra space. With staging
-in `/share` and the library in `/media`, every approval **copies** the
-release and briefly needs its size free a second time, until the staging copy is removed. The
+served by the sync API), so adding a release is an instant rename that needs no extra space. With staging
+in `/share` and the library in `/media`, every release added is **copied** and
+briefly needs its size free a second time, until the staging copy is removed. The
 default is an instant rename only while `library_dir` is on the local `/media` storage, as the
 default `/media/music` is: a library under `/share` or on network storage mounted in `/media` is
 another mount, so put `staging_dir` next to it on the same storage, or accept the copy. The inbox
 can stay in `/share`.
 
-With `delete_source` on, inbox releases need no net space for an approval, because the inbox
-original is removed once the release is pending. Downloaded releases (RSS, plugins),
-`delete_source` off, and a disk that fills up while a release is pending need the extra room.
+With `delete_source` on, inbox releases need no net space for being added, because the inbox
+original is removed once the release has passed the checks. Downloaded releases (RSS, plugins),
+`delete_source` off, and a disk that fills up while a release waits need the extra room.

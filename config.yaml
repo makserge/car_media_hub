@@ -1,7 +1,7 @@
 name: Car Media and Trips
-version: "0.0.16"
+version: "0.0.17"
 slug: car_media_hub
-description: Watches an inbox and RSS feeds for new music, cleans it, asks you to approve or decline in Home Assistant, serves the library to the car app and collects its trips and energy use.
+description: Watches an inbox and RSS feeds for new music, cleans it, adds what passes the checks to the library, serves the library to the car app and collects its trips and energy use.
 url: https://github.com/example/ha-car-media-hub
 arch:
   - aarch64
@@ -14,7 +14,7 @@ homeassistant_api: true
 hassio_api: true
 ingress: true
 ingress_port: 8099
-panel_icon: mdi:music-box-multiple
+panel_icon: mdi:car-outline
 panel_title: Car Media and Trips
 map:
   - share:rw
@@ -23,6 +23,8 @@ map:
 backup_exclude:
   - "browser-profile/**"
   - "browser-incoming/**"
+  - "browser-partial/**"
+  - "browser-salvage/**"
   - "regions/**"
 ports:
   "8100/tcp": null
@@ -40,12 +42,10 @@ options:
   strip_all_tags: false
   check_directory_names: false
   notify_service: ""
-  pending_timeout_hours: 0
   log_level: info
   inbox_enabled: true
   max_release_size_mb: 5000
   min_free_space_gb: 50
-  pending_timeout_action: decline
   sync_enabled: false
   sync_token: ""
   sync_dscp: true
@@ -54,7 +54,6 @@ options:
   rss_poll_minutes: 1440
   rss_run_on_start: true
   rss_max_items_per_scan: 10
-  rss_auto_approve: false
   rss_allow_local_network: false
   browser_enabled: false
   browser_allow_unsandboxed: false
@@ -82,12 +81,10 @@ schema:
   strip_all_tags: bool
   check_directory_names: bool
   notify_service: str?
-  pending_timeout_hours: int(0,8760)
   log_level: list(debug|info|warning|error)
   inbox_enabled: bool
   max_release_size_mb: int(1,1000000)
   min_free_space_gb: float(0,100000)
-  pending_timeout_action: list(decline|approve)
   sync_enabled: bool
   sync_token: password?
   sync_dscp: bool
@@ -96,7 +93,6 @@ schema:
   rss_poll_minutes: int(5,10080)
   rss_run_on_start: bool
   rss_max_items_per_scan: int(1,1000)
-  rss_auto_approve: bool
   rss_allow_local_network: bool
   browser_enabled: bool
   browser_allow_unsandboxed: bool

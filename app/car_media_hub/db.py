@@ -516,29 +516,36 @@ class Database:
             "SELECT DISTINCT k FROM vehicle_hourly WHERE vehicle = ? ORDER BY k", (vehicle,))]
 
     def latest_vehicle_values(self, vehicle: str) -> dict[str, tuple[float, float]]:
-        """``{key: (t_ts, value)}`` of the newest sample of every key."""
+        """``{key: (t_ts, value)}`` of the newest sample of every key; from the hourly values when the samples are pruned."""
         out: dict[str, tuple[float, float]] = {}
         for k in self.vehicle_keys(vehicle):
             row = self._conn.execute(
                 "SELECT t_ts, v FROM vehicle_samples WHERE vehicle = ? AND k = ? ORDER BY t_ts DESC LIMIT 1",
                 (vehicle, k)).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT hour_ts, last FROM vehicle_hourly WHERE vehicle = ? AND k = ? ORDER BY hour_ts DESC LIMIT 1",
+                    (vehicle, k)).fetchone()
             if row:
                 out[k] = (row[0], row[1])
         return out
 
     def vehicle_series(self, vehicle: str, k: str, since_ts: float, until_ts: float,
-                       step_s: int = 0, limit: int = 20000) -> list[tuple[float, float]]:
-        """``[(t_ts, value)]`` of one key in ``[since_ts, until_ts]``; ``step_s`` > 0 averages into buckets."""
+                       step_s: int = 0, limit: int = 20000, last: bool = False) -> list[tuple[float, float]]:
+        """``[(t_ts, value)]`` of one key in ``[since_ts, until_ts]``; ``step_s`` > 0 averages into buckets, or takes the
+        last value of each bucket with ``last`` (state codes have no mean)."""
         if step_s > 0:
+            # with MAX(t_ts) SQLite takes the bare column v from the row that has the maximum
+            value = "v, MAX(t_ts)" if last else "AVG(v), 0"
             rows = self._conn.execute(
-                "SELECT CAST(t_ts / ? AS INTEGER) * ? AS b, AVG(v) FROM vehicle_samples "
+                f"SELECT CAST(t_ts / ? AS INTEGER) * ? AS b, {value} FROM vehicle_samples "
                 "WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts <= ? GROUP BY b ORDER BY b LIMIT ?",
                 (step_s, step_s, vehicle, k, since_ts, until_ts, limit)).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT t_ts, v FROM vehicle_samples WHERE vehicle = ? AND k = ? AND t_ts >= ? AND t_ts <= ? "
                 "ORDER BY t_ts LIMIT ?", (vehicle, k, since_ts, until_ts, limit)).fetchall()
-        return [(float(a), float(b)) for a, b in rows]
+        return [(float(r[0]), float(r[1])) for r in rows]
 
     def vehicle_hourly_series(self, vehicle: str, k: str, since_ts: float, until_ts: float) -> list[dict[str, float]]:
         rows = self._conn.execute(

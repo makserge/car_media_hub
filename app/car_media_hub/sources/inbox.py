@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import shutil
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..config import ARCHIVE_EXTS, Config, check_inbox_dir, path_relation
+from ..names import is_hidden_entry
 from .base import Candidate, Outcome, Source
 from .registry import register_source
 from .remote import _NAME_RE
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PROCESSED_DIR = "_processed"
+_PARTIAL_EXTS = (".crdownload", ".part", ".tmp")  # what browsers call an unfinished download
 
 
 def _archive_suffix(name: str) -> str | None:
@@ -31,6 +34,35 @@ def _archive_suffix(name: str) -> str | None:
         if lower.endswith(ext):
             return ext
     return None
+
+
+def _is_litter(name: str) -> bool:
+    """What Finder or a NAS writes by itself. Other hidden files count: rsync and Syncthing use them while copying."""
+    return name in (".DS_Store", "@eaDir", "__MACOSX", ".directory", "Thumbs.db", "desktop.ini") or name.startswith("._")
+
+
+def _file_snapshot(path: Path) -> dict[str, tuple[int, float]]:
+    """(size, mtime) of every file of an entry (and its folders), desktop and NAS litter left out."""
+    if path.is_symlink():
+        return {}
+    if not path.is_dir():
+        st = path.stat()
+        return {"": (st.st_size, st.st_mtime)}
+    files: dict[str, tuple[int, float]] = {}
+    for root, dirs, names in os.walk(path):
+        dirs[:] = [d for d in dirs if not _is_litter(d)]
+        for name in dirs:  # a new folder is the first step of copying another disc
+            files[(Path(root) / name).relative_to(path).as_posix() + "/"] = (0, 0.0)
+        for name in names:
+            file = Path(root) / name
+            if _is_litter(name) or file.is_symlink():
+                continue
+            try:
+                st = file.stat()
+            except OSError:
+                continue
+            files[file.relative_to(path).as_posix()] = (st.st_size, st.st_mtime)
+    return files
 
 
 def _tree_signature(path: Path) -> tuple[int, float]:
@@ -61,6 +93,15 @@ def _tree_signature(path: Path) -> tuple[int, float]:
             else:
                 size += est.st_size
     return size, newest
+
+
+def _has_files(directory: Path) -> bool:
+    """True when the folder holds a file that is not hidden (a new folder may only have a .DS_Store yet)."""
+    for _dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames if not is_hidden_entry(d)]
+        if any(not is_hidden_entry(name) for name in filenames):
+            return True
+    return False
 
 
 def _remove(path: Path) -> None:
@@ -109,15 +150,18 @@ class InboxSource(Source):
         clock: Callable[[], float] = time.time,
         inbox_dir: Path | None = None,
         name: str | None = None,
-        manual_only: bool = False,
     ) -> None:
-        self.manual_only = manual_only  # a human always decides: never auto-approved, not even by the pending timeout
         self._cfg = cfg
         self._clock = clock
         self._inbox = Path(inbox_dir) if inbox_dir is not None else cfg.inbox_dir
         if name is not None:
             self.name = name
         self._seen: dict[Path, tuple[int, float]] = {}
+        # the signature each entry of the last scan was offered with: finalize compares it, because
+        # files may arrive while the entry is being imported
+        self._offered: dict[Path, tuple[int, float]] = {}
+        # per entry, its files as they were offered (hidden ones left out)
+        self._offered_files: dict[Path, dict[str, tuple[int, float]]] = {}
         # entries left in place after finalize; ignored until their signature changes
         self._handled: dict[Path, tuple[int, float]] = {}
         self._warned: set[str] = set()
@@ -148,7 +192,7 @@ class InboxSource(Source):
         name = custom
         if name is None and directory and path_relation(inbox, cfg.inbox_dir) != "same":
             name = _derived_name(inbox)
-        return cls(cfg, inbox_dir=inbox if directory else None, name=name, manual_only=settings.get("manual_only") is True)
+        return cls(cfg, inbox_dir=inbox if directory else None, name=name)
 
     # ---- safety: the inbox deletes what it imports, so it must never touch the library or staging
     def _layout_problem(self) -> str | None:
@@ -192,16 +236,18 @@ class InboxSource(Source):
         self._last_poll = now
         present: set[Path] = set()
         ready: list[Candidate] = []
-        waiting = held = ignored = partial = 0  # for the Sources table: what the inbox sees but does not import yet
+        self._offered = {}
+        self._offered_files = {}
+        waiting = held = ignored = partial = empty = 0  # for the Sources table: what the inbox sees but does not import yet
         for entry in sorted(inbox.iterdir(), key=lambda p: p.name):
-            if entry.name.startswith((".", "_")) or entry.is_symlink():
+            if entry.name.startswith("_") or is_hidden_entry(entry.name) or entry.is_symlink():
                 continue
             is_dir = entry.is_dir()
             if not is_dir:
                 if not entry.is_file():
                     continue
                 if _archive_suffix(entry.name) is None:
-                    if entry.name.lower().endswith((".crdownload", ".part", ".tmp")):
+                    if entry.name.lower().endswith(_PARTIAL_EXTS):
                         partial += 1
                     else:
                         ignored += 1
@@ -221,6 +267,17 @@ class InboxSource(Source):
                 held += 1
                 continue
             self._handled.pop(entry, None)
+            if is_dir and not _has_files(entry):  # just created: its files are still to come
+                empty += 1
+                self._seen.pop(entry, None)
+                continue
+            if not is_dir:
+                # a placeholder next to the unfinished download (that one is counted by itself)
+                growing = any(entry.with_name(entry.name + ext).exists() for ext in _PARTIAL_EXTS)
+                if growing or sig[0] == 0:
+                    partial += 0 if growing else 1
+                    self._seen.pop(entry, None)
+                    continue
             previous = self._seen.get(entry)
             self._seen[entry] = sig
             if previous is None:
@@ -233,6 +290,8 @@ class InboxSource(Source):
                 name = entry.name
             else:
                 name = entry.name[: -len(_archive_suffix(entry.name) or "")]
+            self._offered[entry] = sig
+            self._offered_files[entry] = _file_snapshot(entry)
             ready.append(Candidate(path=entry, name=name or entry.name, is_dir=is_dir, key=f"{self.name}:{entry.name}"))
         parts = []
         if ready:
@@ -241,6 +300,8 @@ class InboxSource(Source):
             parts.append(f"{waiting} waiting until unchanged for {self._cfg.settle_seconds}s")
         if partial:
             parts.append(f"{partial} still downloading")
+        if empty:
+            parts.append(f"{empty} empty folder{'s' if empty > 1 else ''}")
         if held:
             parts.append(f"{held} left in place (failed or already imported)")
         if ignored:
@@ -265,6 +326,13 @@ class InboxSource(Source):
         )
         return base
 
+    def begin(self, candidate: Candidate) -> None:
+        """The entry is about to be copied: what it holds now is what gets imported (blocking)."""
+        try:
+            self._offered_files[candidate.path] = _file_snapshot(candidate.path)
+        except OSError:
+            pass  # the snapshot of the scan stays
+
     def _finalize_sync(self, candidate: Candidate, outcome: Outcome) -> None:
         path = candidate.path
         self._last_outcome = f"{candidate.name} ({outcome})"
@@ -275,9 +343,22 @@ class InboxSource(Source):
             log.error("Inbox %s: not deleting or moving %s: %s", self.name, path, problem)
             return
         self._seen.pop(path, None)
+        if not path.exists() and not path.is_symlink():
+            return
+        current = _tree_signature(path)
+        self._offered.pop(path, None)
+        files = _file_snapshot(path)
+        offered = self._offered_files.pop(path, files)
+        # hidden files (.DS_Store, @eaDir) and folder times do not count: Finder or a NAS writes them any time
+        if files != offered:
+            # something arrived meanwhile and is not imported yet (or completes a file that failed):
+            # offer the entry again when it is unchanged for a while; the tracks that are in the
+            # library already are dropped then
+            log.info("Inbox %s: %s changed while it was imported; it is looked at again", self.name, path.name)
+            if outcome == "done" and not self._cfg.dedupe_tracks and path.is_dir():
+                self._take_out_imported(path, offered, files)
+            return
         if outcome in ("done", "empty"):
-            if not path.exists() and not path.is_symlink():
-                return
             if self._cfg.delete_source:
                 _remove(path)
             else:
@@ -288,10 +369,23 @@ class InboxSource(Source):
             _remove(path)
         else:
             # failed, or duplicate with action "keep": leave in place, don't re-poll until changed
-            try:
-                self._handled[path] = _tree_signature(path)
-            except OSError:
-                pass
+            self._handled[path] = current
+
+    def _take_out_imported(self, path: Path, offered: dict, files: dict) -> None:
+        """Without dedupe_tracks nothing else keeps the imported files out of the second import."""
+        done = [rel for rel, stamp in offered.items() if not rel.endswith("/") and files.get(rel) == stamp]
+        target = None
+        if not self._cfg.delete_source:
+            (self._inbox / PROCESSED_DIR).mkdir(parents=True, exist_ok=True)
+            target = _unique_dest(self._inbox / PROCESSED_DIR, path.name)
+        for rel in done:
+            if target is None:
+                _remove(path / rel)
+            else:
+                (target / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(path / rel), str(target / rel))
+        if not any(not rel.endswith("/") for rel in _file_snapshot(path)) and set(files) <= set(offered):
+            _remove(path)
 
     async def finalize(self, candidate: Candidate, outcome: Outcome) -> None:
         try:

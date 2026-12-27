@@ -10,6 +10,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from car_media_hub import regions as R
+from car_media_hub import regions_api as D_API
 from car_media_hub import regions_devices as D
 from car_media_hub.regions_web import register_region_pages
 from car_media_hub.sync import LibraryIndex, create_sync_app
@@ -308,9 +309,9 @@ async def test_report_sanitises_numbers(root, api):
 
 
 async def test_report_oversize_and_garbage(root, api):
-    big = body(regions=[{"id": "oberpfalz", "state": "failed", "message": "m" * 190} for _ in range(60)])
+    big = body(regions=[{"id": "oberpfalz", "state": "failed", "message": "m" * 190} for _ in range(300)])
     assert (await post_report(api, big)).status == 413
-    assert (await post_report(api, None, raw=b"x" * 9000)).status == 413
+    assert (await post_report(api, None, raw=b"x" * (D_API.MAX_REPORT_BYTES + 1))).status == 413
     assert (await post_report(api, None, raw="{not json")).status == 400
     assert (await post_report(api, None, raw=b"\xff\xfe")).status == 400
     assert (await post_report(api, None, raw="[" * 5000)).status == 400
@@ -319,7 +320,7 @@ async def test_report_oversize_and_garbage(root, api):
 
 async def test_chunked_oversize_body_is_refused(api):
     async def gen():
-        for _ in range(10):
+        for _ in range(D_API.MAX_REPORT_BYTES // 1024 + 1):
             yield b" " * 1024
 
     resp = await api.post("/api/regions/devices/report", data=gen(), headers={**AUTH, **JSON_H})

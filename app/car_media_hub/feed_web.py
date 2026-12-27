@@ -29,6 +29,14 @@ def _browser_state(controller: Any, browser: Any = None) -> tuple[bool, str]:
     return not problem, problem
 
 
+def _checked_at(source: Any) -> float | None:
+    """When the source last looked for new items (None: not yet)."""
+    try:
+        return source.status().get("last_poll_at")
+    except Exception:  # noqa: BLE001 - only the date is missing then
+        return None
+
+
 async def _feed_api(controller: Any, browser: Any = None) -> web.Response:
     """The feed items of every RSS source: id, title, link and whether the item is marked as done."""
     sources = []
@@ -37,11 +45,12 @@ async def _feed_api(controller: Any, browser: Any = None) -> web.Response:
             items = await source.feed_items()
         except Exception as exc:  # noqa: BLE001 - show the problem instead of an empty list
             log.warning("could not read the feed of %s: %s", source.name, exc)
-            sources.append({"source": source.name, "error": str(exc) or type(exc).__name__, "items": []})
+            sources.append({"source": source.name, "error": str(exc) or type(exc).__name__,
+                            "checked_at": _checked_at(source), "items": []})
             continue
         # defence in depth: the source already filters, but a plugin source may not
         items = [{**item, "link": safe_http_url(item.get("link"))} for item in items]
-        sources.append({"source": source.name, "error": "", "items": items})
+        sources.append({"source": source.name, "error": "", "checked_at": _checked_at(source), "items": items})
     usable, problem = _browser_state(controller, browser)
     return web.json_response({"sources": sources, "browser": usable, "browser_problem": problem})
 
@@ -57,6 +66,22 @@ async def _feed_done(controller: Any, request: web.Request) -> web.Response:
     if source is None:
         return web.json_response({"error": "unknown source"}, status=404)
     source.mark_handled(item_id)
+    return web.json_response({"ok": True})
+
+
+async def _feed_visited(controller: Any, request: web.Request) -> web.Response:
+    """Remember that an item was opened. JSON only, so a cross-site form cannot post it."""
+    if request.content_type != "application/json":
+        return web.json_response({"error": "expected a JSON body"}, status=400)
+    try:
+        body = await request.json()
+        name, item_id = str(body["source"]), str(body["id"])
+    except (ValueError, KeyError, TypeError):
+        return web.json_response({"error": "source and id are required"}, status=400)
+    source = next((s for s in _rss_sources(controller) if s.name == name), None)
+    if source is None or not hasattr(source, "mark_visited") or len(item_id) > 4096:
+        return web.json_response({"error": "unknown source or item"}, status=404)
+    source.mark_visited(item_id)
     return web.json_response({"ok": True})
 
 
@@ -107,6 +132,10 @@ def register_feed_pages(app: web.Application, controller: Any) -> None:
     async def go(request: web.Request) -> web.Response:
         return await _feed_go(controller, request)
 
+    async def visited(request: web.Request) -> web.Response:
+        return await _feed_visited(controller, request)
+
+    app.router.add_post("/api/feed/visited", visited)
     app.router.add_get("/api/feed", feed)
     app.router.add_get("/api/feed/go", go)
     app.router.add_post("/api/feed/done", done)

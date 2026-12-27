@@ -54,6 +54,7 @@ EVENT_DECISION = "car_media_hub_decision"
 _APPROVE_PREFIX = "MW_APPROVE_"
 _DECLINE_PREFIX = "MW_DECLINE_"
 
+_COPY_RETRY_SECONDS = (300, 900, 3600, 24 * 3600)
 STATE_LAST_DELETE = "sync:last_delete_at"  # read by the sync API's empty-library guard
 STATE_LIBRARY_INDEXED = "library:indexed:v1"  # + ":<sha256 of the library path>" (see _indexed_key)
 STATE_LAST_COUNT = "sync:last_count"  # kept by the sync API's empty-library guard
@@ -147,6 +148,35 @@ def _unique_destination(parent: Path, name: str, retired: frozenset[str] | set[s
 
 def _name_token(name: str) -> str:
     return hashlib.sha1(name_key(name).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _move_tracks(content: Path, aside: Path, digests: set[str]) -> None:
+    """Move the files under ``content`` whose SHA-256 is in ``digests`` to ``aside`` (blocking).
+
+    By content, not by name: the names in the report are made printable and need not match the disk.
+    """
+    for path in sorted(content.rglob("*"), reverse=True):  # children before their folder
+        if path.is_symlink():
+            continue
+        if path.is_file():
+            if sha256_file(path) in digests:
+                target = aside / path.relative_to(content)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(path, target)
+        elif path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+
+
+def _move_back(aside: Path, content: Path) -> None:
+    """Undo :func:`_move_tracks` (blocking)."""
+    if not aside.is_dir():
+        return
+    for path in sorted(aside.rglob("*")):
+        if path.is_file():
+            target = content / path.relative_to(aside)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, target)
+    shutil.rmtree(aside, ignore_errors=True)
 
 
 def _approval_tmp(library_dir: Path, release_id: str) -> Path:
@@ -607,6 +637,8 @@ class Controller:
         self._space_needed: dict[str, tuple[int, float]] = {}  # candidate key -> (free bytes needed, since)
         self._need_owner: dict[str, str] = {}  # candidate key -> name of the source that offered it
         self._need_name: dict[str, str] = {}  # candidate key -> release name (shown in the status bar)
+        self._retry: dict[str, tuple[int, float]] = {}  # release id -> failed copies, no new one before this time
+        self._copying: set[str] = set()  # releases whose last attempt got as far as copying
         self._space_warned: set[str] = set()  # releases whose approval already logged a space warning
         # The "library unavailable" notification is (possibly) showing. Kept in the state table, so a
         # restart still dismisses a notification the earlier process posted.
@@ -765,6 +797,7 @@ class Controller:
     def request_poll(self, name: str | None = None) -> list[str]:
         """Make the named source (or every source) poll at the next scan, and start one now."""
         chosen = [s for s in self.sources if name is None or s.name == name]
+        self._retry.clear()  # "Check now": the person may have fixed what stopped a copy
         if name is not None and not chosen:
             raise KeyError(name)
         for source in chosen:
@@ -1025,19 +1058,17 @@ class Controller:
 
         return check
 
-    def _pending_message(self, release: Release, note: str | None = None) -> str:
+    def _added_message(self, release: Release, count: int, dest: Path) -> str:
         report = release.report
-        kept = len(report.get("kept_tracks", []))
         lines = [
-            f"**{md_escape(release.name)}**",
+            f"**{md_escape(release.name)}** ({count} track(s)) was added to {md_escape(dest)}.",
             "",
-            f"- Tracks kept: {kept}",
             f"- Total size: {human_size(report.get('total_bytes', 0))}",
         ]
         for key, label in _REMOVAL_LABELS:
-            count = len(report.get(key, []))
-            if count:
-                lines.append(f"- Removed ({label}): {count}")
+            removed = len(report.get(key, []))
+            if removed:
+                lines.append(f"- Removed ({label}): {removed}")
         if report.get("renamed"):
             lines.append(f"- Renamed: {len(report['renamed'])}")
         if report.get("unsyncable"):
@@ -1051,37 +1082,20 @@ class Controller:
             lines.append(f"- License: {md_escape(report['license'])}")
         if report.get("url"):
             lines.append(f"- Source: {md_escape(report['url'])}")
-        if note:
-            lines.append(f"- Not approved automatically: {md_escape(note)}")
-        lines += ["", f"[Review in Car Media and Trips]({self.review_url})"]
+        lines += ["", f"[Open Car Media and Trips]({self.review_url})"]
         return "\n".join(lines)
 
-    async def _notify_pending(self, release: Release, note: str | None = None) -> None:
-        nid = self._notification_id(release.id)
+    async def _notify_waiting(self, release: Release, reason: str) -> None:
         await self._safe(
             "persistent_create",
             self.ha.persistent_create(
-                nid, f"New music: {_flat(release.name)}", self._pending_message(release, note)
+                self._notification_id(release.id),
+                f"Waiting: {_flat(release.name)}",
+                f"**{md_escape(release.name)}** passed the checks but cannot be added to the library yet: "
+                f"{md_escape(reason)}. It is tried again automatically.\n\n"
+                f"[Open Car Media and Trips]({self.review_url})",
             ),
         )
-        if self.cfg.notify_service:
-            kept = len(release.report.get("kept_tracks", []))
-            data = {
-                "actions": [
-                    {"action": f"{_APPROVE_PREFIX}{release.id}", "title": "Approve"},
-                    {"action": f"{_DECLINE_PREFIX}{release.id}", "title": "Decline"},
-                ],
-                "tag": nid,
-            }
-            await self._safe(
-                "notify",
-                self.ha.notify(
-                    self.cfg.notify_service,
-                    f"New music: {_flat(release.name)}",
-                    f"{kept} track(s), {human_size(release.report.get('total_bytes', 0))}",
-                    data,
-                ),
-            )
 
     async def _clear_notifications(self, release_id: str) -> None:
         nid = self._notification_id(release_id)
@@ -1210,6 +1224,13 @@ class Controller:
                 await asyncio.to_thread(ensure_free, self.cfg.staging_dir, size, min_free)
             source_hash = await asyncio.to_thread(hash_path, cand.path)
             existing = self.db.get_by_source_hash(source_hash)
+            if (existing is not None and existing.status == "pending" and not existing.library_path
+                    and not await asyncio.to_thread((Path(existing.staging_path or "") / "content").is_dir)):
+                logger.warning("The staged files of %s are gone: importing %s again", existing.name, cand.name)
+                await self._clear_notifications(existing.id)
+                await asyncio.to_thread(_rmtree, existing.staging_path)
+                self.db.delete(existing.id)
+                existing = None
             if existing is not None and existing.status == "failed":
                 # Nothing was imported: retry instead of treating (and deleting) it as a
                 # duplicate. Sources bound retries (inbox: on change/restart; RSS:
@@ -1231,7 +1252,7 @@ class Controller:
             if existing is not None:
                 logger.info("Skipping %s: already seen as release %s (%s)",
                             cand.name, existing.id, existing.status)
-                if existing.status != "pending":  # a pending one already has its review notification
+                if existing.status != "pending":  # a waiting one already has its "waiting" notification
                     # never let a re-added entry disappear without a trace (one note per earlier release)
                     await self._safe(
                         "persistent_create",
@@ -1255,13 +1276,13 @@ class Controller:
                 logger.info("Processing %s as release %s", cand.name, release_id)
                 content = staging / "content"
                 await asyncio.to_thread(staging.mkdir, parents=True, exist_ok=True)
+                if (begin := getattr(source, "begin", None)) is not None:
+                    await asyncio.to_thread(begin, cand)
                 await asyncio.to_thread(_populate_content, cand, content, min_free)
                 report_obj = await asyncio.to_thread(
                     clean_release, content, self.cfg, self._known_track_checker()
                 )
                 report = {**report_obj.to_dict(), "source": source.name, **cand.meta}
-                if getattr(source, "manual_only", False):
-                    report["manual_only"] = True  # kept with the release: stays true when the source is later removed
 
                 if not report_obj.kept_tracks:
                     await asyncio.to_thread(_rmtree, staging)
@@ -1284,20 +1305,10 @@ class Controller:
                 self.db.update(release_id, status="pending", report=report)
                 release = self.db.get(release_id)
                 assert release is not None
-            logger.info("Release %s (%s) is pending review: %d track(s)",
+            logger.info("Release %s (%s) passed the checks: %d track(s)",
                         release_id, cand.name, len(report_obj.kept_tracks))
             self._space_is_back()
-            if getattr(source, "auto_approve", False) and not getattr(source, "manual_only", False):
-                try:
-                    release = await self.approve(release_id)
-                except (InvalidState, NoSpaceError) as exc:  # fall back to asking the user
-                    logger.warning("Auto-approval of release %s did not happen: %s", release_id, exc)
-                    await self._notify_pending(release, note=str(exc))
-                except Exception:  # noqa: BLE001 - fall back to asking the user
-                    logger.exception("Auto-approval of release %s failed; asking for review", release_id)
-                    await self._notify_pending(release)
-            else:
-                await self._notify_pending(release)
+            release = await self._add_to_library(release)
             await self._finalize(source, cand, "done")
             return release
         except (NoSpaceError, ExtractionNoSpace) as exc:
@@ -1363,7 +1374,7 @@ class Controller:
         """
         tracks = [(digest, rel) for rel, digest in release.report.get("kept_tracks", [])]
         self.db.add_tracks(release.id, tracks)
-        self.db.update(release.id, status="approved", decided_at=self.clock(), library_path=str(dest))
+        self.db.update(release.id, status="approved", decided_at=self.clock(), library_path=str(dest), error=None)
         logger.info("Approved release %s -> %s", release.id, dest)
         self._retire_name(dest.name)
         self._library_changed()
@@ -1449,7 +1460,7 @@ class Controller:
         """Remember, log (once per problem) and announce that ``problem`` holds work back (loop thread)."""
         self._library_problem = problem
         if problem != self._library_problem_logged:
-            # an unchanged refusal is not logged again: expire_pending and the scans retry it
+            # an unchanged refusal is not logged again: add_waiting retries it at every scan
             self._library_problem_logged = problem
             logger.warning("%s: %s", what, problem)
         else:
@@ -1520,6 +1531,32 @@ class Controller:
             for release in self.db.list(statuses=["approved"], limit=100_000)
         )
 
+    async def _set_known_aside(self, release: Release, content: Path) -> set[str] | None:
+        """Keep the tracks that are in the library by now out of ``content``; None when no track would be left.
+
+        They are moved beside it, not deleted, and come back at the next attempt: placing the release may fail,
+        and the other copy may be deleted before it succeeds.
+        """
+        aside = content.parent / "aside"
+        await asyncio.to_thread(_move_back, aside, content)
+        tracks = release.report.get("kept_tracks", [])
+        known = {digest for _rel, digest in tracks if self.db.has_track(digest)}
+        if not known:
+            return known
+        if all(digest in known for _rel, digest in tracks):
+            return None
+        await asyncio.to_thread(_move_tracks, content, aside, known)
+        logger.info("Release %s (%s): tracks that are in the library already are left out", release.id, release.name)
+        return known
+
+    async def _nothing_new(self, release: Release) -> Release:
+        """Settle a waiting release of which every track has reached the library meanwhile."""
+        await asyncio.to_thread(_rmtree, release.staging_path)
+        self.db.update(release.id, status="empty", decided_at=self.clock(), staging_path=None, error=None)
+        logger.info("Release %s (%s): all its tracks are in the library already", release.id, release.name)
+        await self._clear_notifications(release.id)
+        return self.db.get(release.id) or release
+
     async def approve(self, release_id: str) -> Release:
         """Move a pending release into the library and remember its tracks."""
         async with self._lock(release_id):
@@ -1555,6 +1592,10 @@ class Controller:
                 name = sanitize_name(release.name, release.id)
                 async with self._library_lock:  # no two approvals pick the same folder name
                     await self._check_library_available()
+                    # the release may have waited while the same tracks reached the library with another one
+                    known = await self._set_known_aside(release, content) if self.cfg.dedupe_tracks else set()
+                    if known is None:
+                        return await self._nothing_new(release)
                     dest = await asyncio.to_thread(
                         _pick_destination, self.cfg.library_dir, name, frozenset(self._used_names()),
                         frozenset(self._reserved_names(release.id)),
@@ -1566,6 +1607,7 @@ class Controller:
                     # min_free reserve, which downloads may already have used up to: otherwise nearly
                     # every approval would be refused.
                     reserve = DISK_RESERVE_BYTES
+                    self._copying.add(release.id)
                     worker = asyncio.ensure_future(asyncio.to_thread(
                         _place_in_library, content, _approval_tmp(self.cfg.library_dir, release.id), dest, reserve
                     ))
@@ -1587,6 +1629,11 @@ class Controller:
                             self.db.update(release.id, library_path=None)
                         raise
                     # recorded before the lock is released (see _record_approval)
+                    if known:
+                        report = dict(release.report)
+                        report["kept_tracks"] = [t for t in report.get("kept_tracks", []) if t[1] not in known]
+                        self.db.update(release.id, report=report)
+                        release = self.db.get(release.id) or release
                     count = self._record_approval(release, dest)
                 await self._drop_staging(release)
         await self._clear_notifications(release.id)
@@ -1594,10 +1641,20 @@ class Controller:
             "persistent_create",
             self.ha.persistent_create(
                 f"car_media_hub_approved_{release.id}",
-                f"Approved: {_flat(release.name)}",
-                f"Approved: {md_escape(release.name)} ({count} track(s)) moved to {md_escape(dest)}.",
+                f"New music: {_flat(release.name)}",
+                self._added_message(release, count, dest),
             ),
         )
+        if self.cfg.notify_service:
+            await self._safe(
+                "notify",
+                self.ha.notify(
+                    self.cfg.notify_service,
+                    f"New music: {_flat(release.name)}",
+                    f"{count} track(s) added, {human_size(release.report.get('total_bytes', 0))}",
+                    {"tag": self._notification_id(release.id)},
+                ),
+            )
         # a Library deletion may have forgotten the release since it was recorded: still report the approval
         result = self.db.get(release.id) or replace(
             release, status="approved", library_path=str(dest), staging_path=None
@@ -1617,7 +1674,7 @@ class Controller:
         async with self._lock(release_id):
             release = self._require_pending(release_id)
             await asyncio.to_thread(_rmtree, release.staging_path)
-            self.db.update(release.id, status="declined", decided_at=self.clock(), staging_path=None)
+            self.db.update(release.id, status="declined", decided_at=self.clock(), staging_path=None, error=None)
             logger.info("Declined release %s (%s)", release.id, release.name)
         await self._clear_notifications(release.id)
         result = self.db.get(release.id)
@@ -1652,49 +1709,52 @@ class Controller:
         except Exception:  # noqa: BLE001
             logger.exception("Failed to %s release %s", decision, release_id)
 
-    def _manual_only(self, release: Release) -> bool:
-        """True for a release that must never be approved without a person (the browser's downloads). Decided by the
-        flag stored with the release, not by the current source list: the source may have been switched off or removed
-        since. Releases made before the flag existed are recognised by the reserved source name "browser"."""
-        report = release.report or {}
-        origin = report.get("source")
-        return bool(report.get("manual_only") is True or origin == "browser" or (origin and any(
-            s.name == origin and getattr(s, "manual_only", False) for s in self.sources)))
+    async def _add_to_library(self, release: Release) -> Release:
+        """Move a release that passed the checks into the library; no person is asked.
 
-    async def expire_pending(self) -> None:
-        """Approve or decline (``pending_timeout_action``) pending releases older than
-        ``pending_timeout_hours`` (0 = never)."""
-        hours = self.cfg.pending_timeout_hours
-        if hours <= 0:
-            return
-        action = self.cfg.pending_timeout_action
-        cutoff = self.clock() - hours * 3600
+        When that is not possible now (no space, library folder unavailable or unexpectedly empty) the release
+        stays ``pending`` with the reason in ``error``; :meth:`add_waiting` tries again after every scan.
+        """
+        self._copying.discard(release.id)
+        try:
+            added = await self.approve(release.id)
+        except KeyError:
+            return release
+        except Exception as exc:  # noqa: BLE001 - nothing was changed: try again later
+            current = self.db.get(release.id)
+            if current is None or current.status != "pending":
+                return current or release
+            reason = display_text(str(exc)) or type(exc).__name__
+            if current.id in self._copying and not isinstance(exc, (InvalidState, NoSpaceError)):
+                # the copy itself failed: it may have written gigabytes, so it is not repeated at every scan
+                fails = self._retry.get(current.id, (0, 0.0))[0] + 1
+                delay = _COPY_RETRY_SECONDS[min(fails, len(_COPY_RETRY_SECONDS)) - 1]
+                self._retry[current.id] = (fails, self.clock() + delay)
+            expected = isinstance(exc, (InvalidState, NoSpaceError)) or is_no_space_error(exc)
+            # the text of a wait for space carries the free space of the moment, so it differs at every scan:
+            # that is one reason, said once (the page still gets the current figures)
+            no_space = isinstance(exc, NoSpaceError) or is_no_space_error(exc)
+            told = current.error == reason or (no_space and current.id in self._space_warned)
+            (self._space_warned.add if no_space else self._space_warned.discard)(current.id)
+            if current.error != reason:
+                self.db.update(current.id, error=reason)
+                current = self.db.get(current.id) or current
+            if not told:  # once per reason, not at every scan
+                logger.log(logging.WARNING if expected else logging.ERROR,
+                           "Release %s (%s) is waiting to be added to the library: %s",
+                           current.id, current.name, reason, exc_info=None if expected else exc)
+                await self._notify_waiting(current, reason)
+            return current
+        self._space_warned.discard(release.id)
+        self._retry.pop(release.id, None)
+        return added
+
+    async def add_waiting(self) -> None:
+        """Add the releases that could not be added earlier (and those left from the time of manual review)."""
         for release in self.db.list(statuses=["pending"], limit=100_000):
-            if release.created_at < cutoff:
-                if release.id not in self._expiry_logged:  # a refused approval is retried at every scan
-                    self._expiry_logged.add(release.id)
-                    logger.info("Release %s (%s) expired after %d h: %s", release.id, release.name, hours, action)
-                try:
-                    if action == "approve":
-                        if self._manual_only(release):
-                            continue  # e.g. files saved by the embedded browser: a person decides, or it stays pending
-                        await self.approve(release.id)
-                    else:
-                        await self.decline(release.id)
-                    self._space_warned.discard(release.id)
-                    self._expiry_logged.discard(release.id)
-                except (KeyError, InvalidState) as exc:
-                    logger.debug("Release %s stays pending: %s", release.id, exc)
-                except Exception as exc:  # noqa: BLE001
-                    if isinstance(exc, NoSpaceError) or is_no_space_error(exc):
-                        # the free-space check ran before anything was copied: retrying every scan
-                        # does no harm, but one warning per release is enough
-                        if release.id not in self._space_warned:
-                            self._space_warned.add(release.id)
-                            logger.warning("Cannot approve expired release %s (%s) yet: %s",
-                                           release.id, release.name, exc)
-                    else:
-                        logger.exception("Failed to expire release %s", release.id)
+            if self.clock() < self._retry.get(release.id, (0, 0.0))[1]:
+                continue
+            await self._add_to_library(release)
 
     async def recover(self) -> None:
         """Clean up after a crash.
@@ -1743,7 +1803,7 @@ class Controller:
                 await self._drop_staging(release)
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Main loop: recover and index, then scan and expire every ``scan_interval`` seconds
+        """Main loop: recover and index, then scan and add what is waiting every ``scan_interval`` seconds
         (or as soon as :meth:`request_poll` asks) until stopped."""
         await self.recover()
         await self.refresh_free_space()  # the status shows the free space from the start
@@ -1754,7 +1814,7 @@ class Controller:
         while not stop.is_set():
             try:
                 await self.scan_once()
-                await self.expire_pending()
+                await self.add_waiting()
             except Exception:  # noqa: BLE001
                 logger.exception("Scan iteration failed")
             waiters = {asyncio.ensure_future(stop.wait()), asyncio.ensure_future(self._wake.wait())}

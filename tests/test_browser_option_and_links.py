@@ -10,7 +10,6 @@ from aiohttp import web
 from car_media_hub import browser as br
 from car_media_hub import feed_web
 from car_media_hub.config import Config, load_config
-from car_media_hub.pipeline import Controller
 from car_media_hub.sources import registry
 from car_media_hub.sources.inbox import InboxSource
 
@@ -66,7 +65,7 @@ def test_browser_source_only_exists_when_enabled(tmp_path):
     assert all(s.get("name") != "browser" for s in off)
     on = registry.builtin_specs(cfg_for(tmp_path, browser_enabled=True))
     spec = next(s for s in on if s.get("name") == "browser")
-    assert spec["manual_only"] is True and spec["dir"] == str(tmp_path / "data" / "browser-downloads")
+    assert spec["dir"] == str(tmp_path / "data" / "browser-downloads")
     assert spec["dir"] != str(tmp_path / "inbox")  # never the shared inbox
 
 
@@ -91,24 +90,6 @@ def test_dockerfile_creates_the_user_and_run_sh_protects_the_token():
     docker = (ROOT / "Dockerfile").read_text()
     assert "useradd" in docker and "nologin" in docker and "/data/browser-profile" in docker
     assert "container_environment" in (ROOT / "run.sh").read_text()
-
-
-# ---------------------------------------------------------------- manual-only source (never auto-approved)
-def test_inbox_source_manual_only(tmp_path):
-    cfg = cfg_for(tmp_path, browser_enabled=True)
-    src = InboxSource.create(cfg, None, None, {"name": "browser", "dir": str(cfg.browser_ready_dir), "manual_only": True})
-    assert src.manual_only is True and src.auto_approve is False
-    assert InboxSource.create(cfg, None, None, {}).manual_only is False
-
-
-def test_pending_timeout_approve_skips_manual_only_releases():
-    manual = SimpleNamespace(name="browser", manual_only=True)
-    rss = SimpleNamespace(name="rss", manual_only=False)
-    ctl = SimpleNamespace(sources=[manual, rss])
-    release = lambda src: SimpleNamespace(report={"source": src})  # noqa: E731
-    assert Controller._manual_only(ctl, release("browser")) is True
-    assert Controller._manual_only(ctl, release("rss")) is False
-    assert Controller._manual_only(ctl, SimpleNamespace(report={})) is False
 
 
 # ---------------------------------------------------------------- feed links (H2)

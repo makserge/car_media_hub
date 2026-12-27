@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 DOWNLOADS_DIR = "_downloads"
+LIST_RETRY_MINUTES = (5, 15, 60)  # after the 1st, 2nd and every further failed listing in a row
 _SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
 _NAME_RE = _SAFE_DIR_RE
 
@@ -102,7 +103,7 @@ class RemoteSource(Source):
 
     Settings: ``name`` (state prefix and download folder), ``poll_minutes``, ``check_time``
     (``HH:MM`` local time, daily; replaces the interval), ``run_on_start`` (poll right after
-    start-up, default true), ``max_items_per_scan``, ``auto_approve``.
+    start-up, default true), ``max_items_per_scan``.
     """
 
     type_name: ClassVar[str] = ""  # set by @register_source
@@ -146,9 +147,11 @@ class RemoteSource(Source):
             raise ValueError(f"check_time must be HH:MM or empty, got {check_time!r}")
         self._check_time = parse_hhmm(check_time, "check_time")
         self.run_on_start = self._flag("run_on_start", True)
-        self.auto_approve = self._flag("auto_approve", False)
         self._start = self.clock()
-        self._last_poll: float | None = self._load_last_poll()
+        self._last_poll: float | None = self._load_time(self._lastpoll_key)
+        self._last_success: float | None = self._load_time(self._lastok_key)  # the last listing that worked
+        self._list_failures = 0  # listings that failed in a row
+        self._retry_at: float | None = None  # when to try again after a failed listing
         self._first_poll = True  # no poll yet since start-up
         self._force = False
         self._cancel = asyncio.Event()
@@ -157,6 +160,8 @@ class RemoteSource(Source):
         self._space_check: Callable[[str], int | None] | None = None
         self.waiting_for_space = False
         self._download_sizes: dict[str, int] = {}  # release id -> bytes of its last download (deferred ones)
+        # release id -> (signature, free bytes needed) of a download that did not fit
+        self._download_needs: dict[str, tuple[str, int]] = {}
         self._library_wait_logged = False
         self._space_reason = ""
         self._last_result: str | None = None
@@ -176,11 +181,21 @@ class RemoteSource(Source):
     def _lastpoll_key(self) -> str:
         return f"{self._prefix}:lastpoll"
 
-    def _load_last_poll(self) -> float | None:
+    @property
+    def _lastok_key(self) -> str:
+        return f"{self._prefix}:lastok"
+
+    def _load_time(self, key: str) -> float | None:
         try:
-            return float(self._db.get_state(self._lastpoll_key))  # type: ignore[arg-type]
+            return float(self._db.get_state(key))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return None
+
+    def _save_time(self, key: str, value: float) -> None:
+        try:
+            self._db.set_state(key, repr(value))
+        except Exception:  # noqa: BLE001
+            log.warning("%s: could not persist the poll time", self.name, exc_info=True)
 
     @property
     def retry_delay(self) -> float:
@@ -212,8 +227,11 @@ class RemoteSource(Source):
         if self._check_time is not None:
             hour, minute = self._check_time
             due = _occurrence(base, hour, minute)
-            return due if due > base else _occurrence(base, hour, minute, 1)
-        return base + self.poll_minutes * 60
+            if due <= base:
+                due = _occurrence(base, hour, minute, 1)
+        else:
+            due = base + self.poll_minutes * 60
+        return due if self._retry_at is None else min(due, self._retry_at)
 
     def force_poll(self) -> None:
         """Make the next ``poll()`` run once, whatever the schedule says."""
@@ -246,10 +264,10 @@ class RemoteSource(Source):
         base = super().status()
         base.update(
             last_poll_at=self._last_poll,
+            last_success_at=self._last_success,
             next_poll_at=self.next_poll_at(),
             last_result=self._last_result,
             waiting_for_space=self.waiting_for_space,
-            auto_approve=self.auto_approve,
         )
         return base
 
@@ -313,10 +331,7 @@ class RemoteSource(Source):
         self._first_poll = False
         self._last_poll = now
         self._cancel.clear()  # a stop request of an earlier poll must not stop this one
-        try:
-            self._db.set_state(self._lastpoll_key, repr(now))
-        except Exception:  # noqa: BLE001
-            log.warning("%s: could not persist the poll time", self.name, exc_info=True)
+        self._save_time(self._lastpoll_key, now)
         stats = {"new": 0, "unchanged": 0, "failed": 0, "skipped": 0, "waiting": 0}
         suffix = ""
         self._space_reason = ""  # why a release (or the whole poll) waits for free space
@@ -324,8 +339,14 @@ class RemoteSource(Source):
             releases = await self.list_releases()
         except Exception as exc:  # noqa: BLE001
             log.warning("%s: listing releases failed: %s", self.name, exc)
+            minutes = LIST_RETRY_MINUTES[min(self._list_failures, len(LIST_RETRY_MINUTES) - 1)]
+            self._list_failures += 1
+            self._retry_at = self.clock() + minutes * 60  # the normal schedule goes on besides
             self._last_result = f"listing failed: {exc}"
             return []
+        self._list_failures, self._retry_at = 0, None
+        self._last_success = now
+        self._save_time(self._lastok_key, now)
         candidates: list[Candidate] = []
         seen_ids: set[str] = set()
         for release in releases:
@@ -339,7 +360,9 @@ class RemoteSource(Source):
             except NoSpaceError as exc:
                 self._space_reason = str(exc)
                 stats["waiting"] += 1
-                break
+                if not await asyncio.to_thread(self._has_free_space):
+                    break
+                continue  # only this release does not fit: a smaller one may
             except DownloadCancelled:
                 log.info("%s: download stopped by the user", self.name)
                 suffix = ", stopped"
@@ -363,6 +386,14 @@ class RemoteSource(Source):
             parts.append(f"{stats['skipped']} skipped")
         self._last_result = ", ".join(parts) + suffix
         return candidates
+
+    def _has_free_space(self) -> bool:
+        """True while more than the reserve is free (blocking)."""
+        try:
+            ensure_free(self.cfg.staging_dir, 0, min_free_bytes(self.cfg))
+        except (NoSpaceError, OSError):
+            return False
+        return True
 
     async def _fetch_release(self, release: RemoteRelease, stats: dict[str, int]) -> Candidate | None:
         rid = release.id
@@ -419,9 +450,14 @@ class RemoteSource(Source):
         # declares none: RSS). Only this release waits; the others are still fetched.
         wanted = self._space_wanted(rid)
         if wanted:
-            download = max(total, self._download_sizes.get(rid, 0))
+            wanted += max(total, self._download_sizes.get(rid, 0))
+        # ... or the download itself did not fit (its size is often known only by then)
+        known, need = self._download_needs.get(rid, ("", 0))
+        if known == signature:
+            wanted = max(wanted, need)
+        if wanted:
             try:
-                await asyncio.to_thread(ensure_free, self.cfg.staging_dir, download + wanted, 0)
+                await asyncio.to_thread(ensure_free, self.cfg.staging_dir, wanted, 0)
             except NoSpaceError as exc:
                 log.debug("%s %s: waiting for free space: %s", self.name, rid, exc)
                 self._space_reason = self._space_reason or f"{rid}: {exc}"
@@ -443,7 +479,9 @@ class RemoteSource(Source):
                         progress=lambda received, size, _n=f.name: self._report(release, _n, received, size),
                         cancel=self._cancel, min_free=min_free, name_from_response=f.name_from_response,
                     )
-        except (NoSpaceError, DownloadCancelled):
+        except (NoSpaceError, DownloadCancelled) as exc:
+            if isinstance(exc, NoSpaceError):  # the files before this one take their space again
+                self._download_needs[rid] = (signature, limit - remaining + (exc.needed or min_free))
             await asyncio.to_thread(shutil.rmtree, folder, True)
             raise
         except Exception as exc:  # noqa: BLE001
@@ -457,6 +495,7 @@ class RemoteSource(Source):
             return None
         finally:
             self._downloading = False
+        self._download_needs.pop(rid, None)
         self._download_sizes[rid] = limit - remaining  # a later deferral needs this much on top
         stats["new"] += 1
         return Candidate(

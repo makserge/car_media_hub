@@ -195,7 +195,7 @@ async def test_refresh_builds_atomically_and_the_manifest_sees_it(tmp_path, src)
     ref2 = make(tmp_path, src)
     await ref2.start()
     await ref2.stop()
-    assert ref2.status()["rows"] == 2 and not ref2.due()
+    assert ref2.status()["rows"] == 2 and not ref2.status()["updateAvailable"]
 
 
 async def test_unchanged_source_keeps_the_file(tmp_path, src):
@@ -262,7 +262,6 @@ async def test_no_internet_message(tmp_path):
     assert "ConnectionTimeoutError" in err or "ClientConnectorError" in err
     assert st["lastStage"] == "CSV download"
     assert not ref.output.exists()
-    assert not ref.due()  # the first failure retries after 15 minutes, not at once
 
 
 async def test_page_without_csv_link(tmp_path, src):
@@ -295,11 +294,32 @@ async def test_only_one_build_runs(tmp_path, src):
     gate.set()
 
 
-async def test_loop_does_not_block_and_schedule(tmp_path, src):
+async def test_check_downloads_nothing_and_finds_a_newer_register(tmp_path, src):
+    told = []
+
+    async def tell(message):
+        told.append(message)
+
+    ref = make(tmp_path, src, on_update=tell)
+    st = await ref.check()
+    assert st["updateAvailable"] and not st["hasDatabase"] and not ref.output.exists() and st["checkError"] is None
+    await ref.refresh()  # on request
+    st = await ref.check()
+    assert not st["updateAvailable"]
+    before = ref.output.read_bytes()
+    src.csv, src.etag = NEWER.encode("utf-8-sig"), '"v2"'
+    st = await ref.check()
+    await ref.check()
+    assert st["updateAvailable"] and ref.output.read_bytes() == before and len(told) == 2  # once per newly found file
+    st = await ref.refresh()
+    assert st["rows"] == 3 and not st["updateAvailable"]
+
+
+async def test_check_schedule(tmp_path, src):
     now = [1_000_000.0]
     ref = make(tmp_path, src, clock=lambda: now[0])
     assert ref.due()
-    await ref.refresh()
+    await ref.check()
     assert not ref.due()
     now[0] += 6 * 86400
     assert not ref.due()
@@ -312,15 +332,15 @@ async def test_loop_does_not_block_and_schedule(tmp_path, src):
     await off.stop()
 
 
-async def test_start_runs_the_first_build_by_itself(tmp_path, src):
+async def test_start_only_checks_by_itself(tmp_path, src):
     ref = make(tmp_path, src)
     await ref.start()
     for _ in range(100):
-        if ref.output.exists():
+        if ref.status()["lastCheck"]:
             break
         await asyncio.sleep(0.05)
     await ref.stop()
-    assert ref.output.exists()
+    assert ref.status()["updateAvailable"] and not ref.output.exists()
 
 
 async def test_leftovers_are_removed_at_start(tmp_path, src):
@@ -443,22 +463,22 @@ async def test_convert_and_validate_stages_are_named(tmp_path, src):
 
 async def test_retry_schedule_15_minutes_then_6_hours(tmp_path, src):
     now = [1_000_000.0]
-    src.status = 500
-    ref = make(tmp_path, src, clock=lambda: now[0])
-    await ref.refresh()  # first failure
-    assert not ref.due()
+    src.page_mode = "status:500"
+    ref = make(tmp_path, src, clock=lambda: now[0], probe_days=0)
+    st = await ref.check()  # first failure
+    assert st["checkError"] and not ref.due()
     now[0] += 14 * 60
     assert not ref.due()
     now[0] += 2 * 60
     assert ref.due() and 30 <= ref._sleep_for() <= C.CHECK_EVERY
-    await ref.refresh()  # second failure in a row
+    await ref.check()  # second failure in a row
     now[0] += 3600
     assert not ref.due()
     now[0] += 5.1 * 3600
     assert ref.due()
-    src.status = 200  # a success resets the counter
-    await ref.refresh()
-    assert ref._state["fail_count"] == 0 and ref.status()["lastStage"] is None
+    src.page_mode = "ok"  # a success resets the counter
+    st = await ref.check()
+    assert ref._state["check_fail_count"] == 0 and st["checkError"] is None
 
 
 async def test_phase_shows_attempt_and_host(tmp_path, src):
@@ -492,7 +512,7 @@ async def test_button_endpoint_and_status(tmp_path, src):
         await ref._run_task
         assert ref.status()["rows"] == 2
         page = await (await client.get("/regions")).text()
-        assert 'id="ch-refresh"' in page and "Refresh now" in page
+        assert 'id="ch-refresh"' in page and "Download update" in page
     finally:
         await client.close()
         await ref.stop()

@@ -37,7 +37,7 @@ both answer **413**.
 * `vehicle`: text, 1-64 characters, no control characters (the same string as `vehicle` of a trip).
 * `batch`: optional text (uuid), only logged. Idempotency is **not** by batch but by `(vehicle, t, key)`.
 * `t`: ISO 8601 with a time zone (`Z`), whole seconds. Accepted window: 400 days back to 1 day ahead, and not older
-  than `vehicle_raw_days` (older rows are rejected individually).
+  than `vehicle_raw_days`, or 22 days when that is smaller (older rows are rejected individually).
 * Omit a key when the signal is unknown, stale or mock; never send 0 as a placeholder (null is tolerated and
   skipped). Unknown keys are ignored (a newer app works with an older add-on). A row without any known key is
   rejected.
@@ -59,7 +59,11 @@ both answer **413**.
 | range | km | 0..2000 | `range` | `range` |
 | chg_kw | kW | -400..400 | `charge_power` | `charge_power` |
 | e_in_wh / e_out_wh | Wh (shown as kWh) | 0..1e12 | `energy_in` / `energy_out` (total_increasing) | same |
-| charge_state / drive_state | code | 0..255 | `charge_state` / `drive_state` | same |
+| charge_state / drive_state | code | 0..255 | `charge_state` / `drive_state` (text) | not imported |
+
+`charge_state`: 0 unplugged, 1 plugged in, 2 AC charging, 3 DC charging, 4 charged, 5 fault. `drive_state`: 0 off, 1 accessory,
+2 ready. The sensors and the Vehicle page show the text (`code N` for an unknown code; the sensor attribute `code` has the number);
+buckets and hours of these two use the last value, never a mean. The GET below returns the code.
 
 A value outside its range rejects that row (not the batch). Values are stored as sent; Wh is converted to kWh only
 for the sensors, statistics and charts.
@@ -111,13 +115,16 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/vehicle/samples?key=soc&st
 1. **Storage**: table `vehicle_samples(vehicle, t_ts, k, v)` (`WITHOUT ROWID`, primary key `(vehicle, t_ts, k)`),
    plus `vehicle_hourly` (count, mean, min, max, first, last per hour, recomputed for every touched hour).
 2. **Retention**: raw samples older than `vehicle_raw_days` (default 90, 7..3650) are deleted daily (rounded down
-   to the hour); the hourly aggregates stay without limit. 20 signals sampled every 10 s for 3 h a day are about
+   to the hour), but never before 22 days: the app holds unsent rows for 21 days and deletes them after any `200`, and an hour
+   whose samples are gone could not be recomputed when more of its rows arrive; the hourly aggregates stay without limit. 20 signals sampled every 10 s for 3 h a day are about
    2 million rows (~100 MB) in 90 days.
 3. **Live sensors** `sensor.car_media_hub_vehicle_*` (REST states, `device_class` / `state_class` /
-   `unit_of_measurement` as in the table, `last_sample` attribute): a batch publishes only when its newest row is
-   less than 5 minutes old (so a back-filled batch never shows as "now"); every 10 minutes and on Home
-   Assistant's `homeassistant_started` event all sensors are published again; a sensor whose newest sample is older
-   than 15 minutes becomes `unavailable`. REST states have no `unique_id`, so they cannot be renamed in the UI.
+   `unit_of_measurement` as in the table, `last_sample` attribute), published after a batch, every 10 minutes and on
+   Home Assistant's `homeassistant_started` event. Values that stay meaningful when the car is parked (`soc`, `soc_bms`, `range`,
+   `odo`, `e_in_wh`, `e_out_wh`, `v12`, `v12_soc`, `hv_t_min`, `hv_t_max`, `temp_out`) always show the newest stored value,
+   also after a late batch; `last_sample` tells its age. The momentary ones (all others) are published after a batch only
+   when the value is less than 5 minutes old (so a back-filled batch never shows as "now") and become `unavailable` after
+   15 minutes. REST states have no `unique_id`, so they cannot be renamed in the UI.
    The first vehicle ever seen has the plain names; another vehicle gets its name in the entity id
    (`sensor.car_media_hub_vehicle_zoe_soc`).
 4. **Statistics** (option `vehicle_statistics_import`, default **off**): hourly, every hour touched since the last
@@ -132,4 +139,5 @@ curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/api/vehicle/samples?key=soc&st
 6. **Dashboard**: `docs/lovelace-vehicle.yaml` (history-graph for the live sensors, statistics-graph for the
    imported statistics); the add-on also copies it to `/share/car_media_hub/lovelace-vehicle.yaml` at start.
 
-The vehicle is polled only while the car app has focus, so there is no data for a parked, closed app.
+The car is asked for values only while the Vehicle screen of the car app is open (or during an EV trip), so there is no data for a
+parked car or a closed app. What to set up in the app: DOCS.md, *Vehicle values*.

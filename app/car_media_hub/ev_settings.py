@@ -21,9 +21,10 @@ KNOWN_KEYS = ("operators", "cards", "default_tariff", "battery", "vehicle", "res
 MAX_OPERATORS = 5000
 MAX_CARDS = 500
 MAX_NAME = 120
+DELETED_PREFIX = "del:"  # "updated" key of an operator that was reset: this prefix + the operator name
 MAX_NOTE = 1000
 MAX_TS_MS = 4_102_444_800_000  # year 2100
-VEHICLES = ("id3_58", "id3_77")
+VEHICLES = ("id3_45", "id3_58", "id3_77")  # every preset of the app: one unknown value refuses the whole document
 
 _PRICE = (0.0, 1000.0)
 
@@ -109,7 +110,7 @@ def validate_settings(doc: Any) -> dict[str, Any]:
                     raise InvalidSettings("battery.choice is not a known vehicle")
             elif key == "custom_kwh":
                 if v is not None:
-                    _num(v, "battery.custom_kwh", 20.0, 120.0)
+                    _num(v, "battery.custom_kwh", 1.0, 999.0)  # the range the app accepts
             else:
                 raise InvalidSettings(f"battery.{key} is not a known field")
     if doc.get("vehicle") is not None and doc["vehicle"] not in VEHICLES:
@@ -118,7 +119,7 @@ def validate_settings(doc: Any) -> dict[str, Any]:
         raise InvalidSettings("restrict must be true or false")
     if doc.get("updated") is not None:
         for key, v in _obj(doc["updated"], "updated").items():
-            _str(key, "updated key", 32)
+            _str(key, "updated key", len(DELETED_PREFIX) + MAX_NAME)
             _num(v, f"updated.{key}", 0, MAX_TS_MS)
     return doc
 

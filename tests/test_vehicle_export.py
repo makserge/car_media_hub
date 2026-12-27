@@ -89,7 +89,8 @@ async def test_post_stores_and_answers(env):
     assert body["newest"] == iso(NOW - 600 + 20)
     assert db.count_vehicle_samples("ID.3") == 3 * 5
     await service.drain()
-    assert "sensor.car_media_hub_vehicle_soc" not in ha.states  # newest row is 9.6 minutes old: not live
+    assert ha.states["sensor.car_media_hub_vehicle_soc"][0] == 62  # the last SoC counts for a parked car
+    assert "sensor.car_media_hub_vehicle_hv_power" not in ha.states  # newest row is 9.6 minutes old: not live
 
 
 async def test_idempotent_by_vehicle_time_key(env):
@@ -222,16 +223,18 @@ async def test_republish_rules_and_unavailable(env):
     client, db, ha, service = env
     await post(client, payload(rows(1, start=NOW - 60)))
     await service.drain()
+    power, soc = "sensor.car_media_hub_vehicle_hv_power", "sensor.car_media_hub_vehicle_soc"
     sensors = {e: s for e, s, _ in service.sensors()}
-    assert sensors["sensor.car_media_hub_vehicle_soc"] == 60
-    # 20 minutes later: unavailable by the periodic republish, but a batch publish skips stale samples
+    assert sensors[soc] == 60 and sensors[power] == -5.5
+    # 20 minutes later: a momentary signal is unavailable by the periodic republish, a batch publish skips it
     service._clock = lambda: NOW + 20 * 60
-    assert {e: s for e, s, _ in service.sensors()}["sensor.car_media_hub_vehicle_soc"] == "unavailable"
-    assert service.sensors(after_batch=True) == []
+    sensors = {e: s for e, s, _ in service.sensors()}
+    assert sensors[power] == "unavailable" and sensors[soc] == 60
+    assert power not in {e for e, _, _ in service.sensors(after_batch=True)}
     # between 5 and 15 minutes the value stays for the periodic republish
     service._clock = lambda: NOW + 8 * 60
-    assert {e: s for e, s, _ in service.sensors()}["sensor.car_media_hub_vehicle_soc"] == 60
-    assert service.sensors(after_batch=True) == []
+    assert {e: s for e, s, _ in service.sensors()}[power] == -5.5
+    assert power not in {e for e, _, _ in service.sensors(after_batch=True)}
 
 
 async def test_second_vehicle_gets_a_name_suffix(env):

@@ -44,6 +44,10 @@ class BlockedURL(ValueError):
     """The address must not be opened; the message says why (shown to the viewer)."""
 
 
+class UnresolvedHost(BlockedURL):
+    """The name could not be resolved now (no DNS, no internet): not a verdict about the address, a later try may work."""
+
+
 def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
     if ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
@@ -191,7 +195,7 @@ async def system_resolver(host: str, port: int) -> list[str]:
 
 async def resolve_public(host: str, port: int, resolver: Resolver = system_resolver) -> str:
     """Resolve ``host`` and return the address to connect to; raise :class:`BlockedURL` when the name does not
-    resolve or ANY of its addresses is blocked (a name that also points at the LAN is refused as a whole).
+    resolve (:class:`UnresolvedHost`) or ANY of its addresses is blocked (a name that also points at the LAN is refused as a whole).
     The caller must connect to the returned address, not to the name again (DNS rebinding)."""
     problem = host_problem(host) or port_problem(port)
     if problem:
@@ -202,9 +206,9 @@ async def resolve_public(host: str, port: int, resolver: Resolver = system_resol
     try:
         addresses = await resolver(host, port)
     except OSError as exc:
-        raise BlockedURL(f"{host} could not be resolved") from exc
+        raise UnresolvedHost(f"{host} could not be resolved") from exc
     if not addresses:
-        raise BlockedURL(f"{host} could not be resolved")
+        raise UnresolvedHost(f"{host} could not be resolved")
     parsed = []
     for address in addresses:
         try:

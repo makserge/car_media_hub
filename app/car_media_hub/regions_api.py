@@ -30,7 +30,7 @@ WRITE_TIMEOUT = 120.0
 RETRY_AFTER = "30"
 PREFIX = "/api/regions"
 REPORT_PATH = PREFIX + "/devices/report"
-MAX_REPORT_BYTES = 8 * 1024
+MAX_REPORT_BYTES = 64 * 1024  # current apps send at most 8 KB and shorten a longer report ("truncated")
 _MANAGER = web.AppKey("regions_manager", object)
 
 
@@ -104,7 +104,7 @@ async def _devices(request: web.Request) -> web.StreamResponse:
 
 
 async def _report(request: web.Request) -> web.StreamResponse:
-    """A car app tells which regions it has (JSON, at most 8 KB). The answer carries nothing but ``ok``."""
+    """A car app tells which regions it has (JSON, at most 64 KB). The answer carries nothing but ``ok``."""
     manager: RegionManager = request.app[_MANAGER]
     if request.content_type != "application/json":
         return _json(415, {"error": "unsupported_media_type", "detail": "send application/json"})

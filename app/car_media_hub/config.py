@@ -14,7 +14,6 @@ ARCHIVE_EXTS = (".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".
 
 _DUPLICATE_ACTIONS = ("delete", "keep")
 _LOG_LEVELS = ("debug", "info", "warning", "error")
-_PENDING_TIMEOUT_ACTIONS = ("decline", "approve")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -33,7 +32,6 @@ class Config:
     strip_all_tags: bool = False
     check_directory_names: bool = False
     notify_service: str = ""  # e.g. "mobile_app_pixel_8" (without "notify.")
-    pending_timeout_hours: int = 0
     log_level: str = "info"
     inbox_enabled: bool = True
     max_release_size_mb: int = 5000
@@ -41,7 +39,6 @@ class Config:
     plugins_dir: Path = Path("/config/plugins")  # *.py source plugins (trusted code)
     sources_file: Path = Path("/config/sources.json")  # extra source specs (JSON; YAML if PyYAML is installed)
     min_free_space_gb: float = 50.0  # downloads, staging and extraction keep this much free
-    pending_timeout_action: str = "decline"  # "decline" | "approve" (after pending_timeout_hours)
     sync_enabled: bool = False
     sync_token: str = ""  # stripped; validated by sync.py, never by load_config
     sync_dscp: bool = True  # mark the sync API's file and probe traffic DSCP CS1 (background class on Wi-Fi)
@@ -50,7 +47,6 @@ class Config:
     rss_poll_minutes: int = 1440
     rss_run_on_start: bool = True
     rss_max_items_per_scan: int = 10
-    rss_auto_approve: bool = False
     rss_allow_local_network: bool = False  # let file links of the feed point into the own network
     browser_enabled: bool = False  # the embedded browser (Chromium, Xvfb, filtering proxy): nothing of it starts unless on
     browser_allow_unsandboxed: bool = False  # start Chromium also when its sandbox cannot work here (a compromised page is then NOT contained)
@@ -82,6 +78,16 @@ class Config:
     def browser_incoming_dir(self) -> Path:
         """Where Chromium saves downloads (the only folder the browser user owns there, never watched)."""
         return self.browser_incoming_root / "dl"
+
+    @property
+    def browser_partial_dir(self) -> Path:
+        """Unfinished browser downloads that can be continued (root only)."""
+        return self.data_dir / "browser-partial"
+
+    @property
+    def browser_salvage_dir(self) -> Path:
+        """Where an unfinished archive is unpacked (the extract user must be able to enter it)."""
+        return self.data_dir / "browser-salvage"
 
     @property
     def browser_ready_dir(self) -> Path:
@@ -291,7 +297,7 @@ def check_directory_layout(inbox: Path, staging: Path, library: Path, check_inbo
         raise ValueError(f"staging_dir and library_dir must be different folders ({staging})")
     if rel == "inside" and not _is_hidden_below(staging, library):
         raise ValueError(
-            f"staging_dir ({staging}) must not be inside library_dir ({library}): pending releases would be "
+            f"staging_dir ({staging}) must not be inside library_dir ({library}): releases being processed would be "
             "listed by the sync API (use a folder outside library_dir, such as /media/.car_media_hub/staging; "
             "a hidden folder inside it only works while library_dir exists)"
         )
@@ -367,14 +373,12 @@ def load_config(path: Path = Path("/data/options.json"), data_dir: Path | None =
         strip_all_tags=_bool(raw, "strip_all_tags", False),
         check_directory_names=_bool(raw, "check_directory_names", False),
         notify_service=notify,
-        pending_timeout_hours=_int(raw, "pending_timeout_hours", 0, 0, 8760),
         log_level=_choice(raw, "log_level", "info", _LOG_LEVELS),
         inbox_enabled=_bool(raw, "inbox_enabled", True),
         max_release_size_mb=_int(raw, "max_release_size_mb", 5000, 1, 1_000_000),
         plugins_dir=_path(raw, "plugins_dir", "/config/plugins"),
         sources_file=_path(raw, "sources_file", "/config/sources.json"),
         min_free_space_gb=_number(raw, "min_free_space_gb", 50.0, 0, 100000),
-        pending_timeout_action=_choice(raw, "pending_timeout_action", "decline", _PENDING_TIMEOUT_ACTIONS),
         sync_enabled=_bool(raw, "sync_enabled", False),
         sync_token=_str(raw, "sync_token", ""),
         sync_dscp=_bool(raw, "sync_dscp", True),
@@ -383,7 +387,6 @@ def load_config(path: Path = Path("/data/options.json"), data_dir: Path | None =
         rss_poll_minutes=_int(raw, "rss_poll_minutes", 1440, 5, 10080),
         rss_run_on_start=_bool(raw, "rss_run_on_start", True),
         rss_max_items_per_scan=_int(raw, "rss_max_items_per_scan", 10, 1, 1000),
-        rss_auto_approve=_bool(raw, "rss_auto_approve", False),
         rss_allow_local_network=_bool(raw, "rss_allow_local_network", False),
         browser_enabled=_bool(raw, "browser_enabled", False),
         browser_allow_unsandboxed=_bool(raw, "browser_allow_unsandboxed", False),

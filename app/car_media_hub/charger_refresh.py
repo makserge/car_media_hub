@@ -1,4 +1,4 @@
-"""Builds the charger database for the car app by itself, on a schedule.
+"""Builds the charger database for the car app: looks for a new register on a schedule, downloads it on request.
 
 Source: the Bundesnetzagentur Ladesaeulenregister CSV (CC BY 4.0). The converter is a port of the app repo's
 ``tools/build_charger_db.py`` (same rows, same SQLite schema, so ``ChargerStore`` in the app reads it unchanged).
@@ -8,8 +8,11 @@ on the Bundesnetzagentur page; if the page cannot be used: the address remembere
 file-name pattern for the last 60 days) -> stream the download into a temp file -> convert in a worker thread into a temp
 SQLite file -> validate (schema, row count above a sanity minimum, not far smaller than the current file) -> atomic
 ``os.replace`` onto ``<region_storage_dir>/.resources/chargers/chargers-de.sqlite``. On any failure the old file stays.
-The sync API's manifest (``resources_api``) hashes the new file and the app pulls it the next time it checks.
-Only one run at a time (a lock); the CPU/IO work never runs on the event loop.
+The sync API's manifest (``resources_api``) hashes the new file. The app looks at the manifest once a week (or on **Check now**) and downloads only
+its first database by itself; a newer one waits for the button on the app's Regions screen.
+The schedule only *checks* (:meth:`ChargerRefresher.check`): the address and its ETag / Last-Modified / length are compared
+with what was downloaded last, nothing is downloaded. :meth:`ChargerRefresher.refresh` runs when the person asks for it.
+Only one check or run at a time (a lock); the CPU/IO work never runs on the event loop.
 """
 from __future__ import annotations
 
@@ -389,7 +392,9 @@ class ChargerRefresher:
                  landing_page: str = LANDING_PAGE, clock: Callable[[], float] = time.time,
                  startup_delay: float = STARTUP_DELAY, session_factory: Callable[[], aiohttp.ClientSession] | None = None,
                  page_timeout: aiohttp.ClientTimeout | None = None, probe_timeout: aiohttp.ClientTimeout | None = None,
-                 backoff: tuple[float, ...] = BACKOFF, url_pattern: str = URL_PATTERN, probe_days: int = PROBE_DAYS):
+                 backoff: tuple[float, ...] = BACKOFF, url_pattern: str = URL_PATTERN, probe_days: int = PROBE_DAYS,
+                 on_update: Callable[[str], Any] | None = None):
+        self.on_update = on_update  # told once about every newly found register (a notification)
         self.root = Path(root)
         self.days = refresh_days
         self.source_url = source_url
@@ -407,6 +412,7 @@ class ChargerRefresher:
             timeout=aiohttp.ClientTimeout(total=3600, connect=30, sock_read=90),
             headers={"User-Agent": BROWSER_UA}, connector=aiohttp.TCPConnector(family=socket.AF_INET)))
         self._lock = asyncio.Lock()
+        self._refreshing = False  # one download at a time (a check also takes the lock)
         self._task: asyncio.Task[None] | None = None
         self._run_task: asyncio.Task[Any] | None = None
         self._phase = ""
@@ -449,40 +455,40 @@ class ChargerRefresher:
             "lastSuccess": s.get("last_success"), "rows": s.get("rows"), "sourceUpdated": s.get("source_updated"),
             "lastAttempt": s.get("last_attempt"), "lastError": s.get("last_error"), "lastStage": s.get("last_stage"),
             "unchanged": bool(s.get("unchanged")), "nextRun": self._next_run_iso(),
+            "lastCheck": s.get("last_check"), "checkError": s.get("check_error"),
+            "updateAvailable": bool(s.get("available")) or not self.output.exists(),
+            "hasDatabase": self.output.exists(),
         }
 
     def _retry_after(self) -> float:
-        """15 minutes after the first failure, 6 hours after later ones in a row."""
-        n = self._state.get("fail_count")
+        """15 minutes after the first failed check, 6 hours after later ones in a row."""
+        n = self._state.get("check_fail_count")
         return FIRST_RETRY_AFTER if not isinstance(n, int) or n <= 1 else RETRY_AFTER
 
     def _next_run_iso(self) -> str | None:
+        """When the source is looked at next."""
         if self.days <= 0:
             return None
-        base = self._state.get("last_success_ts")
-        due = (base + self.days * 86400) if isinstance(base, (int, float)) else self._clock()
-        att = self._state.get("last_attempt_ts")
-        if self._state.get("last_error") and isinstance(att, (int, float)):
-            due = max(due, att + self._retry_after())
-        return _iso(due)
+        base = self._state.get("last_check_ts")
+        if not isinstance(base, (int, float)):
+            return _iso(self._clock())
+        return _iso(base + (self._retry_after() if self._state.get("check_error") else self.days * 86400))
 
     def due(self) -> bool:
+        """True when it is time to look for a new register."""
         if self.days <= 0:
             return False
         now = self._clock()
-        last = self._state.get("last_success_ts")
-        if isinstance(last, (int, float)) and last <= now < last + self.days * 86400 and self.output.exists():
-            return False
-        att = self._state.get("last_attempt_ts")
-        if self._state.get("last_error") and isinstance(att, (int, float)) and att <= now < att + self._retry_after():
-            return False
-        return True
+        last = self._state.get("last_check_ts")
+        if not isinstance(last, (int, float)) or last > now:
+            return True
+        return now >= last + (self._retry_after() if self._state.get("check_error") else self.days * 86400)
 
     def _sleep_for(self) -> float:
-        """Hourly check, but wake up when a (15 minute) retry is due sooner."""
-        att = self._state.get("last_attempt_ts")
-        if self._state.get("last_error") and isinstance(att, (int, float)):
-            return min(CHECK_EVERY, max(30.0, att + self._retry_after() - self._clock()))
+        """Hourly, but wake up when a (15 minute) retry is due sooner."""
+        last = self._state.get("last_check_ts")
+        if self._state.get("check_error") and isinstance(last, (int, float)):
+            return min(CHECK_EVERY, max(30.0, last + self._retry_after() - self._clock()))
         return CHECK_EVERY
 
     # lifecycle
@@ -517,7 +523,7 @@ class ChargerRefresher:
         while True:
             try:
                 if self.due():
-                    await self.refresh()
+                    await self.check()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - never end the schedule
@@ -526,15 +532,92 @@ class ChargerRefresher:
 
     def trigger(self) -> bool:
         """Start a run in the background (the 'Refresh now' button); False when one is already running."""
-        if self._lock.locked():
+        if self._refreshing or (self._run_task is not None and not self._run_task.done()):
             return False
+        # a check that holds the lock is waited for: the download the person asked for is not dropped
         self._run_task = asyncio.create_task(self.refresh(), name="charger-refresh-now")
         return True
 
-    # the run
-    async def refresh(self) -> dict[str, Any]:
+    # the check: is there something newer than what was downloaded? Nothing is downloaded here
+    async def check(self) -> dict[str, Any]:
         if self._lock.locked():
             return self.status()
+        notify = None
+        async with self._lock:
+            if not self._state:
+                await asyncio.to_thread(self._load_state)
+            self._phase = "checking for a new register"
+            try:
+                found = await self._look()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if not isinstance(exc, (ChargerError, aiohttp.ClientError, OSError, asyncio.TimeoutError)):
+                    log.exception("charger update check failed")
+                log.warning("charger update check failed: %s", exc)
+                self._state["check_error"] = str(exc) or type(exc).__name__
+                n = self._state.get("check_fail_count")
+                self._state["check_fail_count"] = (n if isinstance(n, int) else 0) + 1
+            else:
+                self._state["check_error"] = None
+                self._state["check_fail_count"] = 0
+                previous = self._state.get("available")
+                self._state["available"] = found
+                if found and found != previous:
+                    notify = found
+            finally:
+                self._phase = ""
+                self._state["last_check_ts"] = self._clock()
+                self._state["last_check"] = _iso(self._clock())
+                await asyncio.shield(asyncio.to_thread(self._save_state))
+        if notify and self.on_update is not None:
+            try:
+                await self.on_update("A newer charger register is available. Open Maps and data and press "
+                                     "\"Download update\".")
+            except Exception:  # noqa: BLE001
+                log.warning("could not announce the charger update", exc_info=True)
+        return self.status()
+
+    async def _look(self) -> dict[str, str] | None:
+        """The newer register (address and validators), or None when the current one is up to date."""
+        async with self._session_factory() as session:
+            url = self.source_url
+            if not url:
+                try:
+                    url = await self._discover(session)
+                except ChargerError as first:
+                    url = str(self._state.get("url") or "")
+                    if not url:
+                        url, _note = await self._probe(session, set())
+                    if not url:
+                        raise first
+            async with session.head(url, headers=CSV_HEADERS, timeout=self.probe_timeout, allow_redirects=True) as resp:
+                status, headers = resp.status, resp.headers
+            if status in (403, 405, 501):  # HEAD refused: a GET that is dropped unread
+                async with session.get(url, headers=CSV_HEADERS, timeout=self.probe_timeout) as resp:
+                    status, headers = resp.status, resp.headers
+        if status != 200:
+            raise HttpStatusError(f"the source answered HTTP {status} for {url}", status)
+        found = {"url": url, "etag": headers.get("ETag", ""), "last_modified": headers.get("Last-Modified", "")}
+        if not self.output.exists() or self._state.get("url") != url:
+            return found
+        for key in ("etag", "last_modified"):
+            old = self._state.get(key)
+            if old and found[key]:
+                return found if found[key] != old else None
+        return None  # the same address and the server gives nothing to compare: the file name carries the date
+
+    # the run
+    async def refresh(self) -> dict[str, Any]:
+        if self._refreshing:
+            return self.status()
+        self._refreshing = True
+        try:
+            return await self._refresh()
+        finally:
+            self._refreshing = False
+
+    async def _refresh(self) -> dict[str, Any]:
         async with self._lock:
             if not self._state:
                 await asyncio.to_thread(self._load_state)
@@ -556,6 +639,11 @@ class ChargerRefresher:
                 self._state["last_error"] = None
                 self._state["last_stage"] = None
                 self._state["fail_count"] = 0
+                self._state["available"] = None
+                self._state["check_error"] = None
+                self._state["check_fail_count"] = 0
+                self._state["last_check_ts"] = self._clock()
+                self._state["last_check"] = _iso(self._clock())
                 self._state["last_success_ts"] = self._clock()
                 self._state["last_success"] = _iso(self._clock())
                 log.info("charger database: %s", result.get("message"))
@@ -659,6 +747,16 @@ class ChargerRefresher:
         # the page is unusable: the address of the last run, then the dated file-name pattern
         notes: list[str] = []
         stored = self._state.get("url")
+        announced = self._state.get("available")
+        if isinstance(announced, dict) and announced.get("url"):
+            # the register that was offered for download, or nothing: an older one would answer "unchanged"
+            # and end the offer
+            try:
+                return await self._download(session, announced["url"], tmp_csv)
+            except ChargerError as exc:
+                out = type(discovery_error)(f"{discovery_error} | the offered register: {exc}")
+                out.stage = getattr(discovery_error, "stage", None)  # type: ignore[attr-defined]
+                raise out from discovery_error
         tried: set[str] = set()
         if isinstance(stored, str) and stored:
             tried.add(stored)

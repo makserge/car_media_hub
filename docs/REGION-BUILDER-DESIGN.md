@@ -55,7 +55,7 @@ Home Assistant OS on 2-4 GB devices (Pi 3, small x86 boxes) cannot do this at al
 ## Alternative (recommended): build on the PC
 
 Run `tools/build_region_pack.py` in the CarNavigationHelper project on a PC (it takes minutes to a few hours and any amount of RAM)
-and copy the finished folder to `/share/car_media_hub/regions/<id>/`; or upload / import the files on the Regions page. This is what
+and copy the finished folder to `/share/car_media_hub/regions/<id>/`; or upload / import the files on the Maps and data page. This is what
 phase 1 supports. A builder could still be added later as a separate, clearly marked add-on for users with a strong host (x86 mini PC
 with 16 GB RAM or more), reusing the manifest and publishing code of phase 1.
 

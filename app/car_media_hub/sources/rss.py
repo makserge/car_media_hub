@@ -89,6 +89,7 @@ class RssSource(RemoteSource):
         self.feed_url = feed_url.strip()
         self.allow_local_network = self.settings.get("allow_local_network", self.cfg.rss_allow_local_network) is True
         self._items: dict[str, FeedItem] = {}
+        self._listed: dict[str, FeedItem] = {}  # what feed_items() returned last, for mark_handled()
         self._warned: set[str] = set()
 
     # ---- downloads
@@ -119,20 +120,45 @@ class RssSource(RemoteSource):
         (the item page, else its first file) and whether the item is handled (downloaded, or marked done)."""
         text, final_url = await self.http.get_text(self.feed_url, f"{self.name} feed")
         items = await asyncio.to_thread(parse_feed, text, final_url)
+        self._listed = {item.id: item for item in items}
         return [
             {
                 "id": item.id,
                 "title": item.title or item.link or item.id,
                 # only http(s) (or relative) links reach the page: a feed must not put javascript: or data: into an href
                 "link": safe_http_url(item.link) or safe_http_url(item.enclosures[0] if item.enclosures else ""),
-                "handled": bool(self._db.get_state(item_key(self._prefix, item.id))),
+                "handled": bool(self._db.get_state(item_key(self._prefix, self._own_id(item)))),
+                "visited": bool(self._db.get_state(self._visited_key(item.id))),
             }
             for item in items
         ]
 
     def mark_handled(self, item_id: str) -> None:
         """Mark a feed item as done by hand (its files were downloaded in the browser)."""
-        self._db.set_state(item_key(self._prefix, item_id), "1")
+        item = self._listed.get(item_id)
+        if item is None:
+            self._db.set_state(item_key(self._prefix, item_id), "1")
+        else:
+            self._db.set_state(item_key(self._prefix, self._own_id(item)), self._handled_mark(item))
+
+    def _own_id(self, item: FeedItem) -> str:
+        """The id ``item`` is handled under: its own, unless another item was handled under that.
+
+        An item without guid takes its page link as id, and a feed that lists one item at a time (or
+        whose items share the home page) reuses it. Such an item gets its own release id (the one it
+        would get if the feed listed several items, see feed._split_shared_ids).
+        """
+        handled = self._db.get_state(item_key(self._prefix, item.id))
+        if handled and item.link_id and handled not in ("1", item_fingerprint(item)):
+            return split_id(item)
+        return item.id
+
+    def mark_visited(self, item_id: str) -> None:
+        """Remember that the person opened this item (shown in another colour on the Media page)."""
+        self._db.set_state(self._visited_key(item_id), "1")
+
+    def _visited_key(self, item_id: str) -> str:
+        return "visited:" + item_key(self._prefix, item_id)
 
     # ---- RemoteSource template
     async def list_releases(self) -> list[RemoteRelease]:
@@ -142,17 +168,11 @@ class RssSource(RemoteSource):
         for item in items:
             if item.id in self._items:
                 continue
-            handled = self._db.get_state(item_key(self._prefix, item.id))
-            if handled:
-                if not item.link_id or handled in ("1", item_fingerprint(item)):
-                    continue  # every file of this item is known already
-                # An item without guid takes its page link as id, and a feed that lists one item at
-                # a time (or whose items share the home page) reuses it: this is another item than
-                # the one handled under this id, so it gets its own release id (the one it would
-                # get if the feed listed several items, see feed._split_shared_ids).
-                item = FeedItem(split_id(item), item.title, item.link, item.enclosures)
-                if item.id in self._items or self._db.get_state(item_key(self._prefix, item.id)):
-                    continue
+            own_id = self._own_id(item)
+            if own_id in self._items or self._db.get_state(item_key(self._prefix, own_id)):
+                continue  # every file of this item is known already
+            if own_id != item.id:
+                item = FeedItem(own_id, item.title, item.link, item.enclosures)
             self._items[item.id] = item
             meta: dict[str, Any] = {"feed": self.feed_url}
             url = item.link or (item.enclosures[0] if item.enclosures else "")

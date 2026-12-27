@@ -171,7 +171,7 @@ def test_listing_of_7z_and_bsdtar_rejects_links_and_traversal(tmp_path, monkeypa
     monkeypatch.setattr(ar, "_run_7z", lambda args, ids=None, fds=(): "Path = a\nSize = 99999999\n\n")
     with pytest.raises(ar.ArchiveError):
         ar._validate_7z_listing(arch, budget)
-    monkeypatch.setattr(ar, "_run_bsdtar", lambda args, ids=None, fds=(): "lrwxrwxrwx  1 0 0 0 Jan  1 2020 evil -> /etc\n")
+    monkeypatch.setattr(ar, "_run_bsdtar", lambda args, ids=None, fds=(), cut_off=False: "lrwxrwxrwx  1 0 0 0 Jan  1 2020 evil -> /etc\n")
     with pytest.raises(ar.ArchiveError):
         ar._validate_bsdtar_listing(arch, budget)
 

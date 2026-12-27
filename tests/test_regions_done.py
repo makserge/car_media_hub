@@ -2,12 +2,15 @@
 the pending regions; an installed region in an older version than the catalogue is an update that is pending."""
 from __future__ import annotations
 
+import hashlib
 import json
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from car_media_hub import regions as R
+from car_media_hub.regions_devices import ReportError
 from car_media_hub.regions_web import register_region_pages
 from test_regions import make_region, root, wait_hashed  # noqa: F401  (root is a fixture)
 from test_regions_resume import Clock
@@ -99,10 +102,62 @@ async def test_page_wording_in_both_languages(root):
     try:
         page = await (await admin.get("/regions")).text()
         for text in ("Installed on the car app (", "Auf der Auto-App installiert (", "no installs pending", "keine Installationen offen",
-                     "Update pending", "Update ausstehend", "Cancel request", "Anfrage zurücknehmen"):
+                     "Update pending", "Update ausstehend", "older file", "ältere Datei", "Cancel request", "Anfrage zurücknehmen"):
             assert text in page
         j = await (await admin.get("/regions/api/list", headers={"X-Requested-With": "car-media-hub"})).json()
         assert j["regions"][0]["done"] is False and j["regions"][0]["installOrder"] == 1
     finally:
         await admin.close()
         await mgr.stop()
+
+
+def sha16(root, rid, name):
+    return hashlib.sha256((root / rid / name).read_bytes()).hexdigest()[:16]
+
+
+def installed(dev, *items):
+    """Report entries (region id, files or None), all installed in the catalogue version."""
+    return report(dev, *[(rid, "installed", CURRENT, {} if files is None else {"files": files}) for rid, files in items])
+
+
+async def test_same_version_but_another_file_is_outdated(root):
+    mgr = await setup(root, ("r-a", "r-b", "r-c"))
+    good = sha16(root, "r-b", "map.pmtiles")
+    await mgr.device_report(installed("device-0001", ("r-a", {"map": "0" * 16}), ("r-b", {"map": good.upper()}), ("r-c", None)))
+    r = await regions_of(mgr)
+    assert (r["r-a"]["done"], r["r-a"]["updatePending"], r["r-a"]["installOrder"]) == (False, True, 1)
+    assert r["r-b"]["done"] is True and r["r-c"]["done"] is True
+    by = {x["id"]: x for x in (await mgr.devices_public())[0]["regions"]}
+    assert (by["r-a"]["outdated"], by["r-a"]["current"]) == (True, False)
+    assert (by["r-b"]["outdated"], by["r-b"]["current"]) == (False, True)
+    assert (by["r-c"]["outdated"], by["r-c"]["current"]) == (False, True)  # an old app sends no files
+    await mgr.stop()
+
+
+async def test_shared_routing_is_compared_with_the_provider(root):
+    for rid, routing in (("r-a", True), ("r-b", False)):
+        make_region(root, rid, routing=routing, group="south")
+    mgr = R.RegionManager(root, 1 << 20, min_free=0, clock=Clock())
+    await mgr.start()
+    await wait_hashed(mgr)
+    assert (await regions_of(mgr))["r-b"]["manifest"]["routingGroup"] == "south"
+    shared = sha16(root, "r-a", "routing.tar")
+    await mgr.device_report(installed("device-0001", ("r-a", {"routing": shared}), ("r-b", {"routing": shared})))
+    assert [x["outdated"] for x in (await mgr.devices_public())[0]["regions"]] == [False, False]
+    await mgr.device_report(installed("device-0001", ("r-a", {"routing": shared}), ("r-b", {"routing": "f" * 16})))
+    assert [x["outdated"] for x in (await mgr.devices_public())[0]["regions"]] == [False, True]
+    await mgr.stop()
+
+
+async def test_reported_files_survive_a_reload_and_are_validated(root):
+    mgr = await setup(root, ("r-a",))
+    await mgr.device_report(installed("device-0001", ("r-a", {"map": "0" * 16, "other": 1})))
+    await mgr.stop()
+    again = R.RegionManager(root, 1 << 20, min_free=0, clock=Clock())
+    await again.start()
+    await wait_hashed(again)
+    assert (await again.devices_public())[0]["regions"][0]["outdated"] is True
+    for bad in ([], {"map": "0" * 15}, {"map": "g" * 16}, {"map": 1}):
+        with pytest.raises(ReportError):
+            await again.device_report(installed("device-0001", ("r-a", bad)))
+    await again.stop()

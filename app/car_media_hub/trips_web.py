@@ -37,6 +37,7 @@ _MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])\Z")
 _TEST_SOURCE = re.compile(r"e2e|test|mock|demo|fake|sim|dummy|sample", re.IGNORECASE)
 _CLOCK = web.AppKey("trips_web_clock", object)
 _GET_DB = web.AppKey("trips_web_db", object)
+_ON_CHANGE = web.AppKey("trips_web_on_change", object)
 
 # map tiles: fetched once by the add-on (identifying User-Agent, OSM tile policy), cached on disk
 TILE_UPSTREAM = os.environ.get("TILE_UPSTREAM", "https://tile.openstreetmap.de/{z}/{x}/{y}.png")
@@ -105,6 +106,20 @@ def _soc_html(trip: dict[str, Any]) -> str:
     return f'{_num(trip["soc_start"], 0)} &rarr; {_num(trip["soc_end"], 0)} %'
 
 
+def _estimate_text(trip: dict[str, Any]) -> str:
+    """Why the end SOC, energy and consumption of a trip are not measured values; "" when they are."""
+    if not trip.get("end_estimated"):
+        return ""
+    age = trip.get("end_age_s")
+    old = f"are {duration_text(age)} old" if age is not None else "are older values"
+    return f"The car sent no live data at the end of the trip: the end values (SOC, energy, consumption) {old}."
+
+
+def _estimate_badge(trip: dict[str, Any]) -> str:
+    text = _estimate_text(trip)
+    return f' <span class="badge test" title="{_e(text)}">est.</span>' if text else ""
+
+
 def month_range(month: str) -> tuple[float, float] | None:
     m = _MONTH.match(month or "")
     if not m:
@@ -118,47 +133,54 @@ def month_range(month: str) -> tuple[float, float] | None:
 # ---------------------------------------------------------------- templates
 
 _CSS = """
-:root{--bg:#f4f4f6;--fg:#1c1c1e;--card:#fff;--line:rgba(128,128,128,.35);--ok:#27ae60;--bad:#c0392b;--info:#2980b9;--warn:#b9770e;--warnbg:#fdf2d9;--bar:#2980b9}
-@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#eee;--card:#2c2c2e;--warn:#f0b34a;--warnbg:#4a3a14;--bar:#5ab0ff}}
+:root{--bg:#f4f4f6;--fg:#1c1c1e;--card:#fff;--line:rgba(128,128,128,.3);--ok:#1e8449;--bad:#c0392b;--info:#1f6fa8;--warn:#8a5a08;--warnbg:#fdf2d9;--bar:#2980b9;--mute:#5d5d66;--btn:#1f6fa8;--okbg:#1e8449;--badbg:#c0392b;--warnbd:#8a5a08}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#eee;--card:#2c2c2e;--ok:#4cc27e;--bad:#ff8a7a;--info:#6cb8f0;--warn:#f0b34a;--warnbg:#4a3a14;--bar:#5ab0ff;--mute:#b4b4bc;--btn:#2a78b8}}
 *{box-sizing:border-box}
-body{font-family:system-ui,sans-serif;margin:0 auto;padding:16px;background:var(--bg);color:var(--fg);max-width:1100px}
-h1{font-size:1.4rem;margin:0 0 8px}h2{font-size:1.05rem;margin:20px 0 8px}
-nav{display:flex;gap:6px;margin:0 0 14px}
-nav a{padding:6px 14px;border-radius:16px;text-decoration:none;color:var(--fg);background:var(--card);box-shadow:0 1px 3px rgba(0,0,0,.15);font-size:.9rem}
-nav a.on{background:var(--info);color:#fff}
+body{font:15px/1.35 system-ui,sans-serif;margin:0 auto;padding:10px 12px;background:var(--bg);color:var(--fg);max-width:1100px}
+h1{font-size:1.15rem;margin:0 0 8px}h2{font-size:1rem;margin:12px 0 6px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+nav a{padding:7px 14px;border-radius:16px;text-decoration:none;color:var(--fg);background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.15);font-size:.9rem}
+nav a.on{background:var(--btn);color:#fff}
 a{color:var(--info)}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:8px 0 14px}
-.stat,.panel{background:var(--card);border-radius:10px;padding:10px 14px;box-shadow:0 1px 3px rgba(0,0,0,.15)}
-.stat .v{font-size:1.35rem;font-weight:600}.stat .l,.sub{font-size:.8rem;opacity:.75}
-.panel{margin:12px 0}
-.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+[hidden]{display:none!important}
+.cards{display:flex;flex-wrap:wrap;gap:2px 18px;margin:8px 0;background:var(--card);border-radius:10px;padding:8px 12px;box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.stat{display:flex;align-items:baseline;gap:5px}
+.panel{background:var(--card);border-radius:10px;padding:8px 12px;box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.stat .v{font-size:1.05rem;font-weight:600}.stat .l,.sub{font-size:.8rem;color:var(--mute)}
+.panel{margin:8px 0}
+details.panel>summary{cursor:pointer;font-weight:600;font-size:.95rem;min-height:26px}
+details.panel[open]>summary{margin-bottom:6px}
+.tools{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;margin:8px 0}
 .tools .grow{flex:1}
-select,.btn,button{font:inherit;font-size:.9rem;border-radius:6px;border:1px solid var(--line);padding:6px 12px;background:var(--card);color:var(--fg);text-decoration:none;cursor:pointer}
-button.danger{background:var(--bad);color:#fff;border:0}button:disabled{opacity:.5}
-.wrap{overflow-x:auto;background:var(--card);border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.15)}
+select,.btn,button{font:inherit;font-size:.9rem;border-radius:6px;border:1px solid var(--line);padding:6px 12px;min-height:34px;background:var(--card);color:var(--fg);text-decoration:none;cursor:pointer}
+.btn{display:inline-flex;align-items:center}
+button.danger{background:var(--badbg);color:#fff;border:0}button:disabled{opacity:.5}
+.wrap{overflow-x:auto;background:var(--card);border-radius:10px;box-shadow:0 1px 2px rgba(0,0,0,.15)}
 table{width:100%;border-collapse:collapse;font-size:.85rem}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td.n,th.n{text-align:right}
 tbody tr:last-child td{border-bottom:0}
-.badge{font-size:.65rem;padding:1px 6px;border-radius:8px;background:#888;color:#fff;vertical-align:middle}
-.badge.test{background:var(--warn);color:#000}
-.empty{opacity:.65;padding:16px}
-.pager{display:flex;justify-content:space-between;align-items:center;margin:10px 0;font-size:.9rem}
+.badge{font-size:.65rem;padding:1px 6px;border-radius:8px;background:#6b6b73;color:#fff;vertical-align:middle}
+.badge.test{background:#f0b34a;color:#000}
+.empty{color:var(--mute);padding:8px 12px;margin:0}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:8px 0;font-size:.85rem}
 .off{opacity:.4;pointer-events:none}
-svg.chart{width:100%;height:auto;display:block}
+svg.chart{width:100%;height:auto;max-height:170px;display:block}
 svg.chart text{fill:currentColor;font-size:10px}
 svg.chart rect{fill:var(--bar)}
-dl.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px 16px;margin:0}
-dl.facts div{min-width:0}dl.facts dt{font-size:.75rem;opacity:.7}dl.facts dd{margin:0;word-break:break-word}
-#map{height:min(60vh,420px);border-radius:10px;background:var(--line);margin-top:8px}
-.note{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin:8px 0;font-size:.85rem}
+dl.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 14px;margin:0}
+dl.facts div{min-width:0}dl.facts dt{font-size:.75rem;color:var(--mute)}dl.facts dd{margin:0;word-break:break-word}
+#map{height:min(55vh,400px);border-radius:10px;background:var(--line);margin-top:8px}
+.note{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:6px 10px;margin:8px 0;font-size:.85rem}
 .error{color:var(--bad);font-size:.85rem}
-#overview{height:min(50vh,380px);border-radius:10px;background:var(--line)}
-.legend{display:flex;align-items:center;gap:8px;font-size:.8rem;margin:6px 0}
-.legend .bar{flex:0 1 160px;height:10px;border-radius:5px;background:linear-gradient(90deg,hsl(120,75%,42%),hsl(60,75%,42%),hsl(0,75%,42%))}
+#overview{height:min(40vh,300px);border-radius:8px;background:var(--line)}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:.8rem;margin:6px 0 0}
+.legend .grow{flex:1}
+.legend .bar{flex:0 1 120px;height:10px;border-radius:5px;background:linear-gradient(90deg,hsl(120,75%,42%),hsl(60,75%,42%),hsl(0,75%,42%))}
 .legend .grey{width:10px;height:10px;border-radius:5px;background:#8a8a8a}
 tr.hl td{background:rgba(41,128,185,.18)}tbody tr[data-id]{cursor:pointer}
 .leaflet-container{font:inherit}
+@media(max-width:640px){.wide{display:none}}
 """
 
 # turns the UTC times into the viewer's local time (the server does not know the viewer's zone)
@@ -180,7 +202,7 @@ def _page(title: str, root: str, active: str, body: str, head: str = "", scripts
         '<meta name="color-scheme" content="light dark">\n'
         f"<title>{_e(title)}</title>\n<style>{_CSS}</style>\n{SESSION_GUARD_TAG}\n{head}</head><body>\n"
         "<h1>Car Media and Trips</h1>\n"
-        f'<nav>{link("review", root, "Media")}{link("trips", root + "trips", "Trips")}{link("vehicle", root + "vehicle", "Vehicle")}{link("regions", root + "regions", "Regions")}</nav>\n'
+        f'<nav>{link("review", root, "Media")}{link("trips", root + "trips", "Trips")}{link("vehicle", root + "vehicle", "Vehicle")}{link("regions", root + "regions", "Maps and data")}</nav>\n'
         f"{body}\n<script>{_TIME_JS}</script>\n{scripts}</body></html>\n"
     )
 
@@ -190,7 +212,7 @@ def chart_svg(trips: list[dict[str, Any]]) -> str:
     points = [(t, consumption(t)) for t in trips]
     points = [(t, c) for t, c in points if c is not None]
     if not points:
-        return '<p class="empty">No consumption data yet.</p>'
+        return '<p class="sub">No consumption data yet.</p>'
     w, h, left, bottom, top = 600, 150, 34, 18, 12
     top_val = max(max(c for _, c in points), 1.0) * 1.1
     slot = (w - left) / len(points)
@@ -221,14 +243,14 @@ def render_trips(stats: dict[str, Any], trips: list[dict[str, Any]], chart_trips
     t, d = stats["total"], stats["last_30_days"]
 
     def card(value: str, label: str) -> str:
-        return f'<div class="stat"><div class="v">{_e(value)}</div><div class="l">{_e(label)}</div></div>'
+        return f'<div class="stat"><span class="v">{_e(value)}</span><span class="l">{_e(label)}</span></div>'
 
     cards = "".join([
-        card(str(t["trips"]), "Trips"),
-        card(f'{t["km"]:.1f}', "Total km"),
-        card(f'{t["kwh"]:.1f}', "Total kWh"),
-        card(_num(t["avg_kwh_per_100km"]), "Avg kWh/100 km"),
-        card(f'{d["km"]:.0f} km', f'Last 30 days ({d["trips"]} trips)'),
+        card(str(t["trips"]), "trips"),
+        card(f'{t["km"]:.1f}', "km"),
+        card(f'{t["kwh"]:.1f}', "kWh"),
+        card(_num(t["avg_kwh_per_100km"]), "kWh/100 km on average"),
+        card(f'{d["km"]:.0f} km', f'in the last 30 days ({d["trips"]} trips)'),
     ])
     options = ['<option value="">All months</option>']
     for m in months:
@@ -247,24 +269,30 @@ def render_trips(stats: dict[str, Any], trips: list[dict[str, Any]], chart_trips
     if trips:
         rows = []
         for trip in trips:
+            about = "~" if trip.get("end_estimated") and trip["energy_kwh"] is not None else ""
             rows.append(
                 f'<tr data-id="{_e(trip["id"])}">'
                 f'<td><a href="trips/{_e(trip["id"])}">{_time_html(trip["started_at"])}</a></td>'
-                f'<td>{_e(_coords(trip["start_lat"], trip["start_lon"]))} &rarr; '
+                f'<td class="wide">{_e(_coords(trip["start_lat"], trip["start_lon"]))} &rarr; '
                 f'{_e(_coords(trip["end_lat"], trip["end_lon"]))}</td>'
                 f'<td class="n">{trip["distance_m"] / 1000:.1f} km</td>'
                 f'<td class="n">{_e(duration_text(trip["duration_s"]))}</td>'
-                f'<td class="n">{_num(trip["energy_kwh"], 2)} kWh</td>'
-                f'<td class="n">{_num(consumption(trip))}</td>'
-                f"<td>{_soc_html(trip)}</td>"
-                f"<td>{_source_html(trip)}</td>"
+                f'<td class="n">{about}{_num(trip["energy_kwh"], 2)} kWh</td>'
+                f'<td class="n">{about}{_num(consumption(trip))}</td>'
+                f"<td>{_soc_html(trip)}{_estimate_badge(trip)}</td>"
+                f'<td class="wide">{_source_html(trip)}</td>'
                 "</tr>"
             )
         table = (
-            '<div class="wrap"><table><thead><tr><th>Start</th><th>From &rarr; to</th><th class="n">Distance</th>'
+            '<div class="wrap"><table><thead><tr><th>Start</th><th class="wide">From &rarr; to</th><th class="n">Distance</th>'
             '<th class="n">Duration</th><th class="n">Energy</th><th class="n">kWh/100 km</th><th>SOC</th>'
-            f'<th>Source</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+            f'<th class="wide">Source</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
         )
+    elif total and page > 1:  # a page number past the end (an old link): the trips are still there
+        table = (f'<div class="wrap"><p class="empty">No trips on page {page}. '
+                 f'<a href="trips{"?month=" + _e(month) if month else ""}">Back to the newest trips</a></p></div>')
+    elif month:
+        table = f'<div class="wrap"><p class="empty">No trips in {_e(month)}.</p></div>'
     else:
         table = '<div class="wrap"><p class="empty">No trips yet. Switch on trip upload in the car app.</p></div>'
     pages = max(1, -(-total // PAGE_SIZE))
@@ -273,21 +301,24 @@ def render_trips(stats: dict[str, Any], trips: list[dict[str, Any]], chart_trips
                  else '<span class="btn off">&larr; Newer</span>')
     next_link = (f'<a class="btn" href="trips?page={page + 1}{qs}">Older &rarr;</a>' if page < pages
                  else '<span class="btn off">Older &rarr;</span>')
-    pager = f'<div class="pager">{prev_link}<span>Page {page} of {pages} ({total} trips)</span>{next_link}</div>'
+    pager = (f'<div class="pager">{prev_link}<span>Page {page} of {pages} ({total} trips)</span>{next_link}</div>'
+             if pages > 1 or page > 1 else "")
     q_month = f"?month={_e(month)}" if month else ""
+    if not t["trips"]:  # nothing at all: one line, no empty map, chart and table
+        body = '<div class="wrap"><p class="empty">No trips yet. Switch on trip upload in the car app.</p></div>'
+        return _page("Trips - Car Media and Trips", "./", "trips", body)
     overview = (
-        f'<h2>Map {_e(month) if month else "(all trips)"}</h2>'
+        f'<details class="panel" open><summary>Map {_e(month) if month else "(all trips)"}</summary>'
         f'<div id="overview" data-url="trips/overview.json{q_month}" data-tiles="tiles/{{z}}/{{x}}/{{y}}.png?v=1"></div>'
         '<div class="legend"><span id="overview-note" class="sub">Loading map...</span><span class="grow"></span>'
         '<span id="legend-lo">?</span><span class="bar"></span><span id="legend-hi">?</span>'
         '<span class="sub">kWh/100 km</span><span class="grey"></span><span class="sub">unknown</span></div>'
-        '<div class="sub">Solid line: uploaded track. Dashed line: start to end only. Click a line or a row.</div>'
+        '<div class="sub">Solid line: uploaded track. Dashed line: start to end only. Click a line or a row. '
+        "Without internet access on the Home Assistant host the map background stays plain.</div></details>"
     )
-    body = (
-        f'<div class="cards">{cards}</div>{overview}'
-        f'<h2>Consumption, last {CHART_TRIPS} trips (kWh/100 km)</h2><div class="panel">{chart_svg(chart_trips)}</div>'
-        f"<h2>Trips</h2>{tools}{table}{pager}"
-    )
+    chart = (f'<details class="panel"><summary>Consumption, last {CHART_TRIPS} trips (kWh/100 km)</summary>'
+             f"{chart_svg(chart_trips)}</details>")
+    body = f'<div class="cards">{cards}</div>{overview}{chart}{tools}{table}{pager}'
     head = ('<link rel="stylesheet" href="static/leaflet/leaflet.min.css">\n'
             '<script src="static/leaflet/leaflet.min.js"></script>\n')
     return _page("Trips - Car Media and Trips", "./", "trips", body, head=head,
@@ -307,8 +338,9 @@ if(box&&typeof L!=='undefined'){
 var a=[+box.dataset.startLat,+box.dataset.startLon],z=[+box.dataset.endLat,+box.dataset.endLon];
 var pts=box.dataset.shape?decode(box.dataset.shape,6):[];
 var map=L.map(box);
+if(map.attributionControl)map.attributionControl.setPrefix(false);
 L.tileLayer(box.dataset.tiles,{maxZoom:19,
-attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors'}).addTo(map);
 var layer;
 if(pts.length>1){layer=L.polyline(pts,{color:'#2f8fe0',weight:4,opacity:.9}).addTo(map);a=pts[0];z=pts[pts.length-1];}
 else{layer=L.polyline([a,z],{color:'#2f8fe0',weight:3,dashArray:'6 8'}).addTo(map);}
@@ -333,6 +365,7 @@ def render_trip(trip: dict[str, Any], sample_count: int) -> str:
     def fact(label: str, value: str) -> str:
         return f"<div><dt>{_e(label)}</dt><dd>{value}</dd></div>"
 
+    est = _estimate_badge(trip)
     facts = "".join([
         fact("Start", _time_html(trip["started_at"])),
         fact("End", _time_html(trip["ended_at"])),
@@ -340,9 +373,9 @@ def render_trip(trip: dict[str, Any], sample_count: int) -> str:
         fact("To", _e(_coords(trip["end_lat"], trip["end_lon"]))),
         fact("Distance", f'{trip["distance_m"] / 1000:.2f} km'),
         fact("Duration", _e(duration_text(trip["duration_s"]))),
-        fact("Energy", f'{_num(trip["energy_kwh"], 2)} kWh'),
-        fact("Consumption", f'{_num(consumption(trip))} kWh/100 km'),
-        fact("SOC", _soc_html(trip)),
+        fact("Energy", f'{_num(trip["energy_kwh"], 2)} kWh{est}'),
+        fact("Consumption", f'{_num(consumption(trip))} kWh/100 km{est}'),
+        fact("SOC", _soc_html(trip) + est),
         fact("Outside temperature", "-" if trip["ext_temp_c"] is None else f'{trip["ext_temp_c"]:.1f} &deg;C'),
         fact("Vehicle", _e(trip["vehicle"] or "-")),
         fact("Source", _source_html(trip)),
@@ -351,15 +384,16 @@ def render_trip(trip: dict[str, Any], sample_count: int) -> str:
     ])
     shape = trip.get("shape") or ""
     note = "" if shape else (
-        '<div class="note">No track was uploaded for this trip. In the car app switch on <b>Include the driven route</b> '
-        "(Settings, Trips): the app then sends the track of this trip again if it still has it. "
-        "The dashed line only connects start and end.</div>")
+        '<div class="note">No track was uploaded for this trip, so the dashed line only connects start and end. '
+        "To get the driven route, switch on <b>Include the driven route</b> in the car app. It then sends it for future trips "
+        "and once more for up to 200 trips that it uploaded without one.</div>")
+    if est:
+        note = f'<div class="note">{_e(_estimate_text(trip))}</div>' + note
     head = ('<meta name="cmh-root" content="../">\n'
             '<link rel="stylesheet" href="../static/leaflet/leaflet.min.css">\n'
             '<script src="../static/leaflet/leaflet.min.js"></script>\n')
     body = (
-        '<p><a href="../trips">&larr; All trips</a></p>'
-        f'<h2>Trip {_time_html(trip["started_at"])}</h2>'
+        f'<h2><a href="../trips">&larr; All trips</a> &middot; Trip {_time_html(trip["started_at"])}</h2>'
         f'<div class="panel"><dl class="facts">{facts}</dl></div>'
         f"{note}"
         f'<div id="map" data-tiles="../tiles/{{z}}/{{x}}/{{y}}.png?v=1" data-shape="{_e(shape)}" '
@@ -474,8 +508,11 @@ r=0;sh=0;do{b=s.charCodeAt(i++)-63;r|=(b&31)<<sh;sh+=5;}while(b>=32);lon+=(r&1)?
 out.push([lat/f,lon/f]);}return out;}
 var map=L.map(box);
 L.tileLayer(box.dataset.tiles,{maxZoom:19,
-attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors'}).addTo(map);
 map.setView([51,10],5);
+if(map.attributionControl)map.attributionControl.setPrefix(false);
+var fold=box.closest?box.closest('details'):null;
+if(fold)fold.addEventListener('toggle',function(){if(fold.open)map.invalidateSize();});
 var layers={},rows={},current=null;
 function colour(c,lo,hi){if(c===null||c===undefined)return '#8a8a8a';
 var f=hi>lo?Math.min(1,Math.max(0,(c-lo)/(hi-lo))):0;return 'hsl('+Math.round(120*(1-f))+',75%,42%)';}
@@ -524,7 +561,7 @@ box.scrollIntoView({behavior:'smooth',block:'nearest'});});});
 
 CSV_HEADER = ["id", "started_at", "ended_at", "start_lat", "start_lon", "end_lat", "end_lon", "distance_km",
               "duration_s", "energy_kwh", "soc_start", "soc_end", "consumption_kwh_per_100km", "ext_temp_c",
-              "source", "vehicle", "has_track"]
+              "source", "vehicle", "has_track", "end_estimated", "end_age_s"]
 
 
 def _csv_text(value: str | None) -> str:
@@ -552,6 +589,8 @@ def build_csv(trips: list[dict[str, Any]], decimal_comma: bool = False) -> bytes
             n(t["distance_m"] / 1000.0, 3), t["duration_s"], n(t["energy_kwh"], 3),
             n(t["soc_start"], 1), n(t["soc_end"], 1), n(consumption(t), 2), n(t["ext_temp_c"], 1),
             _csv_text(t["source"]), _csv_text(t["vehicle"]), "yes" if t.get("has_shape") else "no",
+            "" if t.get("end_estimated") is None else "yes" if t["end_estimated"] else "no",
+            "" if t.get("end_age_s") is None else t["end_age_s"],
         ])
     return ("﻿" + out.getvalue()).encode("utf-8")
 
@@ -622,6 +661,12 @@ async def trip_delete(request: web.Request) -> web.Response:
     tid = _trip_id(request)
     if tid is None or not _db(request).delete_trip(tid):
         return web.json_response({"ok": False, "error": "trip not found"}, status=404)
+    on_change = request.app.get(_ON_CHANGE)
+    if on_change is not None:  # the Home Assistant sensors (last trip, totals) must not keep showing the deleted trip
+        try:
+            on_change()
+        except Exception:  # noqa: BLE001 - the trip is deleted; the periodic publication corrects the sensors
+            log.exception("Publishing the trip sensors after a deletion failed")
     return web.json_response({"ok": True, "deleted": tid})
 
 
@@ -667,9 +712,13 @@ async def tile(request: web.Request) -> web.StreamResponse:
 
 
 def register_trip_pages(app: web.Application, get_db: Callable[[], Any],
-                        clock: Callable[[], float] = time.time) -> None:
+                        clock: Callable[[], float] = time.time,
+                        on_change: Callable[[], None] | None = None) -> None:
+    """``on_change`` is called after a trip was deleted on the page (publishes the Home Assistant sensors again)."""
     app[_GET_DB] = get_db
     app[_CLOCK] = clock
+    if on_change is not None:
+        app[_ON_CHANGE] = on_change
     r = app.router
     r.add_get("/trips", trips_page)
     r.add_get("/trips.csv", trips_csv)

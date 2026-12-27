@@ -7,10 +7,10 @@ configuration:
     description: Ein eigener Ordner, der auf neue Veröffentlichungen überwacht wird; alles darin wird nach dem Import gelöscht (oder nach _processed verschoben). Unter /share oder /media, aber nie /share oder /media selbst und nie die Medienbibliothek oder den Staging-Ordner enthaltend oder darin liegend.
   staging_dir:
     name: Staging-Ordner
-    description: Arbeitsordner, in dem Veröffentlichungen bis zu Ihrer Entscheidung entpackt und bereinigt werden. Darf nicht der Bibliotheksordner sein (darin nur unter einem versteckten Punkt-Ordner). Am besten auf demselben Speicher wie die Bibliothek, dann ist das Freigeben ein sofortiges Verschieben statt Kopieren.
+    description: Arbeitsordner, in dem Veröffentlichungen vor der Übernahme in die Bibliothek entpackt und bereinigt werden. Darf nicht der Bibliotheksordner sein (darin nur unter einem versteckten Punkt-Ordner). Am besten auf demselben Speicher wie die Bibliothek, dann ist die Übernahme ein sofortiges Verschieben statt Kopieren.
   library_dir:
     name: Bibliotheksordner
-    description: Ziel freigegebener Veröffentlichungen. Jede Veröffentlichung wird ein Unterordner.
+    description: Ziel der geprüften Veröffentlichungen. Jede Veröffentlichung wird ein Unterordner.
   scan_interval:
     name: Scan-Intervall (Sekunden)
     description: Wie oft der Eingangsordner nach neuen Einträgen durchsucht wird.
@@ -34,13 +34,7 @@ configuration:
     description: Entfernt auch jede Datei in einem Ordner, dessen Name kyrillische Zeichen enthält.
   notify_service:
     name: Benachrichtigungsdienst
-    description: Optionaler Mobile-Notify-Dienst ohne Präfix "notify." (zum Beispiel mobile_app_pixel_8). Aktiviert die Schaltflächen Freigeben/Ablehnen.
-  pending_timeout_hours:
-    name: Zeitlimit für offene Einträge (Stunden)
-    description: Entscheidet automatisch über Veröffentlichungen, die länger als diese Stunden warten (siehe "Aktion bei Zeitlimit"). 0 schaltet das Zeitlimit aus.
-  pending_timeout_action:
-    name: Aktion bei Zeitlimit
-    description: Was mit einer Veröffentlichung nach dem Zeitlimit passiert - "decline" löscht sie, "approve" verschiebt sie in die Bibliothek. Veröffentlichungen des eingebetteten Browsers werden nie automatisch freigegeben.
+    description: Optionaler Mobile-Notify-Dienst ohne Präfix "notify." (zum Beispiel mobile_app_pixel_8).
   log_level:
     name: Log-Stufe
     description: Ausführlichkeit des Add-on-Logs.
@@ -74,9 +68,6 @@ configuration:
   rss_max_items_per_scan:
     name: RSS-Veröffentlichungen pro Prüfung
     description: Höchstzahl neuer Feed-Einträge, die pro Prüfung geladen werden.
-  rss_auto_approve:
-    name: RSS-Veröffentlichungen automatisch freigeben
-    description: Verschiebt bereinigte RSS-Veröffentlichungen ohne Rückfrage in die Bibliothek. Standardmäßig aus.
   rss_allow_local_network:
     name: RSS-Downloads aus dem lokalen Netzwerk erlauben
     description: Dateilinks des Feeds dürfen auf Adressen im eigenen Netzwerk zeigen. Standardmäßig aus. Die Feed-Adresse selbst darf immer lokal sein.
@@ -91,7 +82,7 @@ configuration:
     description: Ordner mit den Offline-Kartenregionen (ein Unterordner je Region mit map.pmtiles, routing.tar, places.sqlite und manifest.json), die die Auto-App über die Sync-API herunterlädt. Muss unter /share, /media, /config oder /data/regions liegen (letzterer ist von Add-on-Backups ausgenommen; /share und /media sind in vollen Backups enthalten, große Pakete vergrößern sie) und darf weder Bibliotheks-, Staging- oder Inbox-Ordner sein noch diese enthalten oder darin liegen. Standard /share/car_media_hub/regions (Samba-Freigabe "share").
   region_max_file_mb:
     name: Größte Regionsdatei (MB)
-    description: Obergrenze für eine Regionsdatei, die du auf der Seite Regions hochlädst oder von einer URL importierst. Größere Übertragungen werden abgebrochen. Uploads und Importe lassen außerdem den Wert "Mindestens freier Speicher (GB)" (min_free_space_gb) frei und brechen darunter ab.
+    description: Obergrenze für eine Regionsdatei, die du auf der Seite Maps and data hochlädst oder von einer URL importierst. Größere Übertragungen werden abgebrochen. Uploads und Importe lassen außerdem den Wert "Mindestens freier Speicher (GB)" (min_free_space_gb) frei und brechen darunter ab.
   region_import_max_hours:
     name: Zeitlimit eines Regionsimports (Stunden)
     description: Ein Import von einer URL wird nach so vielen Stunden gestoppt (der Teil-Download bleibt erhalten und wird fortgesetzt). 0 bedeutet kein Limit. Standard 6.
@@ -108,14 +99,14 @@ configuration:
     name: Größe des Kopie-Speichers (GB)
     description: Obergrenze aller temporären unkomprimierten Kopien zusammen; die ältesten werden zuerst gelöscht. Eine größere Datei wird nicht entpackt. Standard 12.
   charger_refresh_days:
-    name: Aktualisierung der Ladesäulen-Datenbank (Tage)
-    description: Das Add-on lädt das Ladesäulenregister der Bundesnetzagentur selbst herunter und baut so oft die Ladesäulen-Datenbank für die Auto-App (1-365 Tage; die Auto-App holt sie dann wöchentlich ab). 0 schaltet die automatische Aktualisierung aus (die Schaltfläche auf der Seite Regions funktioniert weiter). Braucht Internetzugang. Standard 7.
+    name: Suche nach Updates (Tage)
+    description: Wie oft das Add-on nach einem neueren Ladesäulenregister und neueren importierten Kartendateien sucht (1-365 Tage). Es sucht nur; heruntergeladen wird auf der Seite Maps and data. 0 schaltet die automatische Suche aus. Braucht Internetzugang. Standard 7.
   vehicle_export_enabled:
     name: Fahrzeugwerte der Auto-App annehmen
     description: Speichert die Fahrzeugsignale (Ladestand, Leistung, 12 V, Temperaturen ...), die die Auto-App an POST /api/vehicle/samples sendet (braucht sync_enabled), veröffentlicht sie als sensor.car_media_hub_vehicle_* und zeigt sie auf der Seite Vehicle. Standard an.
   vehicle_raw_days:
     name: Rohe Fahrzeugwerte aufbewahren (Tage)
-    description: Rohwerte, die älter sind, werden täglich gelöscht; stündliche Minimum-, Mittel- und Maximumwerte bleiben unbegrenzt. 7-3650, Standard 90.
+    description: Rohwerte, die älter sind, werden täglich gelöscht; stündliche Minimum-, Mittel- und Maximumwerte bleiben unbegrenzt. 7-3650, Standard 90; mindestens 22 Tage bleiben immer erhalten, weil die Auto-App zurückgehaltene Werte so spät noch senden kann.
   vehicle_statistics_import:
     name: Fahrzeugverlauf in die Home-Assistant-Statistik importieren
     description: Importiert stündlich den gespeicherten Verlauf mit den ursprünglichen Zeitstempeln als Langzeitstatistik (IDs car_media_hub:vehicle_*), damit Statistik-Diagramme auch nachgetragene Werte zeigen. Braucht eine Home-Assistant-Version, die recorder/import_statistics von Add-ons annimmt; wird es abgelehnt, steht das im Log und das Add-on versucht es bis zum nächsten Start nicht mehr. Standard aus.

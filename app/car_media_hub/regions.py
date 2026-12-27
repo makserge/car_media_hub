@@ -755,6 +755,9 @@ def build_catalogue(
 # ------------------------------------------------------------------ hash worker
 
 
+READ_RETRY_SECONDS = 60.0  # pause after a read error, so a failing disk is not read without end
+
+
 class HashWorker:
     """One daemon thread that hashes region files one after the other and stores the result in ``files.json``."""
 
@@ -764,6 +767,7 @@ class HashWorker:
         self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._pending: set[tuple[str, str]] = set()
         self._progress: dict[tuple[str, str], float] = {}
+        self._retry_at: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
         self._file_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -772,8 +776,9 @@ class HashWorker:
     def submit(self, region_id: str, file: str) -> None:
         key = (region_id, file)
         with self._lock:
-            if key in self._pending or self._stopped:
+            if key in self._pending or self._stopped or time.monotonic() < self._retry_at.get(key, 0.0):
                 return
+            self._retry_at.pop(key, None)
             self._pending.add(key)
             self._progress[key] = 0.0
             if self._thread is None:
@@ -839,6 +844,11 @@ class HashWorker:
                     if self._stopped:
                         return
                     continue  # changed (or incomplete) while it was read: once more
+                except store.ReadError as exc:  # no verdict about the file: stays unverified, a later rescan asks again
+                    with self._lock:
+                        self._retry_at[(region_id, file)] = time.monotonic() + READ_RETRY_SECONDS
+                    log.warning("Regions: %s/%s could not be verified, trying again later: %s", region_id, file, exc)
+                    return
                 except store.VerifyError as exc:
                     store.record_verified(directory, file, list(stamps), problem=str(exc))
                     log.warning("Regions: %s/%s is damaged: %s", region_id, file, exc)
@@ -969,6 +979,7 @@ class RegionManager:
         self._dirty = True
         self._scan_lock = asyncio.Lock()
         self._catalogue_cache: tuple[int, bytes] | None = None
+        self._sent_empty: frozenset[str] = frozenset()  # regions without files in the catalogue the app got last
         self._generation = 0
         self._busy: set[tuple[str, str]] = set()  # (region, kind) with an upload or import running or waiting
         self._active: set[tuple[str, str]] = set()  # (region, kind) written right now (what the catalogue calls "updating")
@@ -979,6 +990,12 @@ class RegionManager:
         self._ready_error = ""
         self.streams = StreamBudget()  # downloads on the sync API: per client and in total (shared with music and probe)
         self._refresh_task: asyncio.Task[None] | None = None  # a rescan started by a file request, running in the background
+
+    def import_policy(self) -> Any:
+        """Which addresses an import (and the update check of an imported file) may use."""
+        from . import regions_import
+
+        return self._import_policy or regions_import.ImportPolicy()
 
     # -- lifecycle
     async def start(self) -> None:
@@ -1332,9 +1349,11 @@ class RegionManager:
         hashing = self._hasher.busy() or any(f.sha256 is None for r in regions for f in r.files.values())
         cached = self._catalogue_cache
         if cached is not None and cached[0] == self._generation and not hashing and not self._active:
+            self._sent_empty = frozenset()  # only a catalogue without hashing or arriving files is cached
             return cached[1]
         building = frozenset(self._active)
         doc = build_catalogue(regions, self._hasher.progress, self._clock(), building)
+        self._sent_empty = frozenset(e["id"] for e in doc["regions"] if not e["files"])
         body = json.dumps(doc, separators=(",", ":"), ensure_ascii=True).encode("ascii")
         if not hashing and not building:
             self._catalogue_cache = (self._generation, body)
@@ -1565,8 +1584,15 @@ class RegionManager:
         shared = {r.id: (g, providers[g].files["routing"].size) for r in regions
                   if (g := r.manifest.get("routingGroup")) and g in providers}
         versions = {r.id: region_version(r) for r in regions}
+        hashes: dict[str, dict[str, str]] = {}
+        for r in regions:
+            files = dict(r.files)
+            group = r.manifest.get("routingGroup")
+            if group and group in providers:  # as in build_catalogue: a group serves the provider's routing file
+                files["routing"] = providers[group].files["routing"]
+            hashes[r.id] = {kind: f.sha256 for kind, f in files.items() if f.sha256}
         wanted = frozenset(r.id for r in regions if r.want.get("wanted"))
-        return await self.devices.public_list(cancelled, install_order(regions), shared, versions, wanted)
+        return await self.devices.public_list(cancelled, install_order(regions), shared, versions, wanted, hashes)
 
     async def device_report(self, data: Any) -> None:
         """Store the report of a car app and settle removals that every known device confirmed."""
@@ -1600,12 +1626,17 @@ class RegionManager:
         devices = await self.devices.load()
         if not devices:
             return
+        # The app skips a region without files (hashing, a new file arriving, no map) and then reports it as "absent" although
+        # its files are still in the car. "removed" is only said after the app saw the removal request.
+        doc = build_catalogue(regions, self._hasher.progress, self._clock(), frozenset(self._active))
+        offered = {e["id"] for e in doc["regions"] if e["files"]} - self._sent_empty
         for region in pending:
             ts = region.want.get("removeAtTs", 0.0)
+            confirmed = ("absent", "removed") if region.id in offered else ("removed",)
             gone = True
             for d in devices:
                 entry = d["regions"].get(region.id) or {}
-                if entry.get("state") not in ("absent", "removed") or entry.get("updatedTs", 0) < ts:
+                if entry.get("state") not in confirmed or entry.get("updatedTs", 0) < ts:
                     gone = False
                     break
             if not gone:
@@ -1629,6 +1660,8 @@ class RegionManager:
         self._storer.cancel(region_id)  # a running compression of its files would only read deleted data
         await asyncio.to_thread(self._plain.evict, region_id)
 
+        from . import regions_import
+
         def work() -> None:
             # only regular files are expected inside; links are unlinked, never followed
             for entry in os.scandir(directory):
@@ -1637,6 +1670,8 @@ class RegionManager:
                 else:
                     os.unlink(entry.path)
             os.rmdir(directory)
+            for kind in KINDS:
+                _unlink_quiet(regions_import.source_path(directory, kind))
 
         for attempt in range(5):
             try:
@@ -1657,7 +1692,9 @@ class RegionManager:
         if (region_id, kind) in self._busy:
             raise RegionError("an upload or import of this file is running: cancel it first", 409)
         self._storer.cancel(region_id, kind)
+        from . import regions_import
         removed = await asyncio.to_thread(store.delete_stored, directory, kind)
+        await asyncio.to_thread(_unlink_quiet, regions_import.source_path(directory, kind))
         await asyncio.to_thread(self._plain.evict, region_id, FILE_NAMES[kind])
         self.invalidate()
         if not removed:
@@ -1716,6 +1753,8 @@ class RegionManager:
             final = directory / FILE_NAMES[kind]
             await asyncio.to_thread(self.before_publish, directory, kind)
             await asyncio.to_thread(os.replace, tmp, final)
+            from . import regions_import
+            await asyncio.to_thread(_unlink_quiet, regions_import.source_path(directory, kind))  # not from that address any more
             await asyncio.to_thread(self._trust, region_id, FILE_NAMES[kind])
             log.info("Regions: stored %s/%s (%s)", region_id, FILE_NAMES[kind], human_bytes(size))
         except BaseException:
@@ -1802,7 +1841,7 @@ class RegionManager:
         expected = (expected_sha256 or "").strip().lower()
         if expected and not SHA256_RE.fullmatch(expected):
             raise RegionError("sha256 must be 64 hexadecimal digits")
-        policy = self._import_policy or regions_import.ImportPolicy()
+        policy = self.import_policy()
         safe_url = regions_import.check_url_syntax(url, policy)
         if sum(1 for t in self._tasks.values() if t.state in ("queued", "running")) >= regions_import.MAX_QUEUED_IMPORTS:
             raise RegionError("too many imports are queued, wait for one to finish", 429)

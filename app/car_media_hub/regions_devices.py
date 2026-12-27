@@ -33,13 +33,16 @@ PAUSED_AFTER_SECONDS = 180  # a downloading report older than this means the app
 NETWORK_WORDS = ("connection", "network", "timeout", "timed out", "wi-fi", "wifi", "offline", "unreachable", "interrupted",
                  "http 5", "http 429", "reset", "broken pipe", "no route")
 MAX_DEVICES = 20
-MAX_REGIONS_PER_DEVICE = 100
+MAX_REGIONS_PER_DEVICE = 100  # in one report
+MAX_STORED_REGIONS = 300  # with the entries kept from before a truncated report
 STALE_SECONDS = 90 * 24 * 3600
 MAX_NAME = 60
 MAX_VERSION = 40
 MAX_MESSAGE = 200
 MAX_BYTES_VALUE = 1 << 50
 MAX_RATE = 1e9  # bytes per second an app may report
+FILE_KINDS = ("map", "routing", "places")
+SHA_PREFIX_RE = re.compile(r"[0-9a-f]{16}")  # the first 16 hex digits of the SHA-256 of an installed file
 RATE_TAU_SECONDS = 60.0  # time constant of the exponential average of the rate derived from consecutive reports
 RATE_KEEP_SECONDS = 600  # a rate older than this is forgotten
 MIN_ETA_RATE = 50 * 1024  # below this the estimate is meaningless ("measuring...")
@@ -80,6 +83,30 @@ def _clean_rate(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= MAX_RATE:
         raise ReportError("bytesPerSecond must be a number from 0 to 1e9")
     return float(value)
+
+
+def _clean_files(value: Any) -> dict[str, str]:
+    """The optional ``files`` of a report region (kind -> SHA-256 prefix); unknown kinds are ignored."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ReportError("files must be an object")
+    out: dict[str, str] = {}
+    for kind in FILE_KINDS:
+        prefix = value.get(kind)
+        if prefix is None:
+            continue
+        if not isinstance(prefix, str) or SHA_PREFIX_RE.fullmatch(prefix.lower()) is None:
+            raise ReportError("files entries must be 16 hexadecimal digits")
+        out[kind] = prefix.lower()
+    return out
+
+
+def _stored_files(value: Any) -> dict[str, str]:
+    try:
+        return _clean_files(value)
+    except ReportError:
+        return {}
 
 
 def round_eta_minutes(seconds: float) -> int:
@@ -142,6 +169,7 @@ def clean_report(data: Any, now: float, valid_region_id: Callable[[object], bool
             "bytesDone": _clean_int(item.get("bytesDone"), "bytesDone", MAX_BYTES_VALUE),
             "bytesTotal": _clean_int(item.get("bytesTotal"), "bytesTotal", MAX_BYTES_VALUE),
             "updatedAt": _iso(now), "updatedTs": now,
+            "files": _clean_files(item.get("files")),
         }
         regions[rid]["bestBytes"], regions[rid]["bestTotal"] = regions[rid]["bytesDone"], regions[rid]["bytesTotal"]
         regions[rid]["reportedRate"] = _clean_rate(item.get("bytesPerSecond"))
@@ -151,6 +179,7 @@ def clean_report(data: Any, now: float, valid_region_id: Callable[[object], bool
         "name": _clean_text(data.get("name"), "name", MAX_NAME),
         "appVersion": _clean_text(data.get("appVersion"), "appVersion", MAX_VERSION),
         "lastSeen": _iso(now), "lastSeenTs": now, "regions": regions,
+        "truncated": data.get("truncated") is True,
     }
 
 
@@ -179,7 +208,7 @@ def _reload(data: Any, valid_region_id: Callable[[object], bool]) -> dict[str, A
     raw = data.get("regions")
     for rid, item in (raw.items() if isinstance(raw, dict) else ()):
         state = _state(item.get("state")) if isinstance(item, dict) else None
-        if not valid_region_id(rid) or state is None or len(regions) >= MAX_REGIONS_PER_DEVICE:
+        if not valid_region_id(rid) or state is None or len(regions) >= MAX_STORED_REGIONS:
             continue
         try:
             regions[rid] = {
@@ -191,7 +220,7 @@ def _reload(data: Any, valid_region_id: Callable[[object], bool]) -> dict[str, A
                 "bestBytes": _clean_int(item.get("bestBytes", item.get("bytesDone")), "b", MAX_BYTES_VALUE),
                 "bestTotal": _clean_int(item.get("bestTotal", item.get("bytesTotal")), "b", MAX_BYTES_VALUE),
                 "reportedRate": _stored_rate(item.get("reportedRate")), "rate": _stored_rate(item.get("rate")),
-                "rateTs": _num(item.get("rateTs")),
+                "rateTs": _num(item.get("rateTs")), "files": _stored_files(item.get("files")),
             }
         except ReportError:
             continue
@@ -227,6 +256,17 @@ def derive_rate(old: dict[str, Any] | None, entry: dict[str, Any]) -> None:
         alpha = 1.0 - math.exp(-dt / RATE_TAU_SECONDS)
         instant = previous + alpha * (instant - previous)
     entry["rate"], entry["rateTs"] = instant, entry["updatedTs"]
+
+
+def keep_missing(previous: dict[str, Any] | None, doc: dict[str, Any]) -> None:
+    """A report marked ``truncated`` left regions out to stay small: what the device said about them before stays, with its
+    old time (so it never confirms a removal that was asked for later)."""
+    if previous is None or not doc["truncated"]:
+        return
+    for rid, old in previous["regions"].items():
+        if len(doc["regions"]) >= MAX_STORED_REGIONS:
+            return
+        doc["regions"].setdefault(rid, old)
 
 
 def carry_progress(previous: dict[str, Any] | None, doc: dict[str, Any]) -> None:
@@ -396,7 +436,9 @@ class DeviceStore:
         known = {d["deviceId"] for d in existing}
         if doc["deviceId"] not in known and len(known) >= MAX_DEVICES:
             raise ReportError(f"too many devices (at most {MAX_DEVICES}); a device is dropped after 90 days without a report", 429)
-        carry_progress(next((d for d in existing if d["deviceId"] == doc["deviceId"]), None), doc)
+        previous = next((d for d in existing if d["deviceId"] == doc["deviceId"]), None)
+        carry_progress(previous, doc)
+        keep_missing(previous, doc)
         target = self._dir / f"{doc['deviceId']}.json"
         try:
             if target.exists() and not stat.S_ISREG(os.lstat(target).st_mode):
@@ -446,7 +488,7 @@ class DeviceStore:
     async def public_list(
         self, cancelled: dict[str, float] | None = None, order: dict[str, int] | None = None,
         shared: dict[str, tuple[str, int]] | None = None, versions: dict[str, str] | None = None,
-        wanted: frozenset[str] | set[str] | None = None,
+        wanted: frozenset[str] | set[str] | None = None, hashes: dict[str, dict[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """The devices as JSON for the page and for tooling: regions as a list, ``ageSeconds`` since the last report.
 
@@ -463,7 +505,9 @@ class DeviceStore:
         that wait for it get ``waitingForShared`` and ``sharedRouting`` (``bytes``, ``doneBytes``) instead of looking stuck at 0 %.
         ``versions`` (region id -> catalogue version) and ``wanted`` (ids with an install request) tell what is done: ``current``
         is true for an installed region whose reported version is the catalogue's (or unknown), ``updatePending`` for a wanted
-        one installed in an older version. ``queue`` / ``queuePosition`` count only the pending regions of the device (queued
+        one installed in an older version. ``hashes`` (region id -> kind -> catalogue SHA-256, only the known ones): an installed
+        region whose reported ``files`` prefix differs from one of them is ``outdated`` and not current, whatever its version
+        says; without ``files`` or a known hash there is no verdict. ``queue`` / ``queuePosition`` count only the pending regions of the device (queued
         ones and updates), dense, in request order; an installed current region has no position.
         """
         now = self._clock()
@@ -472,6 +516,7 @@ class DeviceStore:
         shared = shared or {}
         versions = versions or {}
         wanted = wanted or frozenset()
+        hashes = hashes or {}
         out = []
         for d in await self.load():
             regions = []
@@ -495,9 +540,13 @@ class DeviceStore:
                         rate, source = e["reportedRate"], "app"
                     elif e["rate"] is not None and now - e["rateTs"] <= RATE_KEEP_SECONDS:
                         rate, source = e["rate"], "derived"
-                current = e["state"] == "installed" and (not e["version"] or not versions.get(rid) or e["version"] == versions[rid])
+                known = hashes.get(rid, {})
+                outdated = e["state"] == "installed" and any(
+                    kind in known and not known[kind].startswith(prefix) for kind, prefix in e["files"].items())
+                current = (e["state"] == "installed" and not outdated
+                           and (not e["version"] or not versions.get(rid) or e["version"] == versions[rid]))
                 regions.append({
-                    "current": current, "updatePending": e["state"] == "installed" and not current and rid in wanted,
+                    "current": current, "outdated": outdated, "updatePending": e["state"] == "installed" and not current and rid in wanted,
                     "bytesPerSecond": round(rate) if rate else 0, "rateSource": source, "etaSeconds": None, "etaMinutes": None,
                     "startsInSeconds": None, "waitingForShared": False, "sharedRouting": None,
                     "leftBytes": max(0, total - done) if total > 0 else None,

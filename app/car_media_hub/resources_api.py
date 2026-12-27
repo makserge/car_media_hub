@@ -1,4 +1,7 @@
-"""Small data files the car app refreshes by itself (the charger databases), on the sync API (same bearer token).
+"""Small data files for the car app (the charger databases), on the sync API (same bearer token).
+
+The app checks the manifest once a week or on **Check now**. It downloads only its first database by itself; a newer one is
+offered on its Regions screen and waits for the button there.
 
 ``GET /api/resources/manifest`` lists ``<region_storage_dir>/.resources/chargers/*.sqlite`` with size and SHA-256 (and keeps a layout-1 ``files.json`` descriptor of them next to the files, see regions_store.py);
 ``GET /api/resources/files/chargers/<name>`` serves one of them (sendfile, single byte range, strong ``ETag`` = SHA-256; the hash comes from a cache keyed by size, mtime, inode and ctime of the open file, never from a re-read per request). Strict name

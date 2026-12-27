@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import PurePosixPath
+
+from .config import AUDIO_EXTS
 
 SYNC_AUDIO_EXTS = frozenset({".mp3", ".flac", ".wav", ".ogg", ".m4a"})
 MAX_SEGMENT_BYTES = 240  # cyp writes "<name>.part" and NAME_MAX is 255 bytes
@@ -23,10 +26,18 @@ MACOSX_DIR = "__MACOSX"
 def is_hidden_entry(name: str) -> bool:
     """True for a single entry name the importer treats as junk: hidden (leading dot) or ``__MACOSX``.
 
-    The cleaner deletes such entries and the nested-archive extraction skips them, so both use this
-    one rule. Pass a bare file or folder name, never a path.
+    Music may start with dots too: a name with two or more leading dots ("...And Justice for All") and an
+    audio file with one (".38 Special.mp3", but not the AppleDouble "._x.mp3") are ordinary entries, which
+    get a listable name from :func:`safe_component`. The cleaner deletes hidden entries and the nested-archive
+    extraction skips them, so both use this one rule. Pass a bare file or folder name, never a path.
     """
-    return name.startswith(".") or name == MACOSX_DIR
+    if name == MACOSX_DIR:
+        return True
+    if not name.startswith("."):
+        return False
+    if name.startswith(".."):
+        return not name.strip(". ")
+    return name.startswith("._") or PurePosixPath(name).suffix.lower() not in AUDIO_EXTS
 
 
 def replace_surrogates(text: str) -> str:

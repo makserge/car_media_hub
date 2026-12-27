@@ -138,8 +138,8 @@ def builtin_specs(cfg: Config) -> list[dict[str, Any]]:
     if cfg.inbox_enabled:
         specs.append({"type": "inbox"})
     if cfg.browser_enabled:
-        # files saved by the embedded browser: their own inbox, and a human always decides (manual_only)
-        specs.append({"type": "inbox", "name": "browser", "dir": str(cfg.browser_ready_dir), "manual_only": True})
+        # files saved by the embedded browser: their own inbox
+        specs.append({"type": "inbox", "name": "browser", "dir": str(cfg.browser_ready_dir)})
     if cfg.rss_feed_url:
         specs.append(
             {
@@ -150,7 +150,6 @@ def builtin_specs(cfg: Config) -> list[dict[str, Any]]:
                 "poll_minutes": cfg.rss_poll_minutes,
                 "run_on_start": cfg.rss_run_on_start,
                 "max_items_per_scan": cfg.rss_max_items_per_scan,
-                "auto_approve": cfg.rss_auto_approve,
             }
         )
     return specs

@@ -52,6 +52,8 @@ USER_AGENT = "CarMediaAndTripsHub/regions (Home Assistant add-on)"
 async def _public_address(host: str, port: int) -> str:
     try:
         return await netguard.resolve_public(host, port)
+    except netguard.UnresolvedHost as exc:  # an outage: retried and resumed like a lost connection
+        raise TransferInterrupted(str(exc)) from None
     except netguard.BlockedURL as exc:
         raise RegionError(f"the address is refused: {exc}") from None
 
@@ -181,6 +183,46 @@ def _discard(*paths: Path) -> None:
             os.unlink(path)
         except OSError:
             pass
+
+
+SOURCES_DIR = ".sources"  # in the regions folder (never a valid region id)
+
+
+def _write_source(directory: Path, kind: str, record: dict[str, Any]) -> None:
+    path = source_path(directory, kind)
+    path.parent.mkdir(exist_ok=True)
+    write_json_atomic(path, record)
+
+
+def source_path(directory: Path, kind: str) -> Path:
+    """The record of where ``<region>/<kind>`` came from. It holds the full address (which may carry a token), so it
+    lives beside the region folders, not inside the one that is copied to a USB stick."""
+    return directory.parent / SOURCES_DIR / f"{directory.name}.{kind}.json"
+
+
+async def probe_source(policy: ImportPolicy, url: str) -> dict[str, Any]:
+    """ETag, Last-Modified and length of the file at ``url`` now, through the same checks as an import; nothing is
+    downloaded (one byte is asked for and the answer is dropped unread)."""
+    url = check_url_syntax(url, policy)
+
+    def make_session(ip: str) -> aiohttp.ClientSession:
+        connector = aiohttp.TCPConnector(resolver=_PinnedResolver(ip), limit=1, force_close=True) if ip else aiohttp.TCPConnector(limit=1, force_close=True)
+        timeout = aiohttp.ClientTimeout(total=60, sock_connect=policy.connect_timeout, sock_read=policy.read_timeout)
+        return aiohttp.ClientSession(connector=connector, timeout=timeout, auto_decompress=False, headers={"User-Agent": USER_AGENT})
+
+    session, response, _final = await _hop(make_session, policy, url, {"Accept-Encoding": "identity", "Range": "bytes=0-0"})
+    try:
+        if response.status == 206:
+            total = response.headers.get("Content-Range", "").rpartition("/")[2]
+            size = int(total) if total.isdigit() else None
+        elif response.status == 200:
+            size = response.content_length
+        else:
+            raise RegionError(f"the server answered {response.status}")
+        return {"etag": response.headers.get("ETag", ""), "lastModified": response.headers.get("Last-Modified", ""), "size": size}
+    finally:
+        response.close()  # the body is not read
+        await session.close()
 
 
 def discard_import_files(directory: Path, kind: str) -> None:
@@ -324,10 +366,13 @@ async def run_import(manager: "RegionManager", task: "ImportTask", directory: Pa
             if status == 416 and offset:
                 total_text = response.headers.get("Content-Range", "").rpartition("/")[2]
                 if total_text.isdigit() and int(total_text) == offset:
+                    meta_doc = meta
                     break  # the part is complete already
                 await asyncio.to_thread(_discard, part, meta_path)
                 offset, meta = 0, {}
                 continue
+            if status in (408, 429) or status >= 500:  # overloaded or restarting: retried like a lost connection
+                raise TransferInterrupted(f"the server answered {status}")
             if status not in (200, 206):
                 raise RegionError(f"the server answered {status}")
             if status == 200 and offset:
@@ -422,5 +467,10 @@ async def run_import(manager: "RegionManager", task: "ImportTask", directory: Pa
     await asyncio.to_thread(manager.before_publish, directory, kind)
     await asyncio.to_thread(os.replace, part, final)
     await asyncio.to_thread(_discard, meta_path)
+    # where the file came from, so a newer one there can be noticed (map_updates.py)
+    await asyncio.to_thread(_write_source, directory, kind, {
+        "address": url, "etag": meta_doc.get("etag", ""), "lastModified": meta_doc.get("lastModified", ""),
+        "size": part_stat.st_size,
+    })
     if digest is not None:
         task.sha256, task.published = digest.hexdigest(), (part_stat.st_size, part_stat.st_mtime_ns)

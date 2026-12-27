@@ -22,6 +22,7 @@ from car_media_hub.vehicle_export import install_lovelace, republish_loop
 from car_media_hub.diskspace import min_free_bytes
 from car_media_hub.build_info import build_info
 from car_media_hub.charger_refresh import ChargerRefresher
+from car_media_hub.map_updates import MapUpdateChecker
 from car_media_hub.regions import RegionManager
 from car_media_hub.pipeline import DEFAULT_REVIEW_URL, EVENT_DECISION, EVENT_MOBILE_ACTION, Controller
 from car_media_hub.sources import Source, build_sources, builtin_specs, load_plugins, load_sources_file
@@ -113,7 +114,7 @@ def warn_library_missing(cfg: Config) -> bool:
             return False
     except OSError as exc:
         logger.warning(
-            "library_dir %s cannot be read (%s); the sync API answers 503 and approvals wait "
+            "library_dir %s cannot be read (%s); the sync API answers 503 and releases wait to be added "
             "until it can", cfg.library_dir, exc.strerror or exc)
         return True
     if cfg.sync_enabled:
@@ -258,7 +259,8 @@ def make_region_manager(cfg: Config) -> RegionManager:
 
 
 def make_charger_refresher(cfg: Config, regions: RegionManager) -> ChargerRefresher:
-    """Weekly build of the charger database into <region_storage_dir>/.resources/chargers (served by resources_api)."""
+    """The charger database in <region_storage_dir>/.resources/chargers (served by resources_api): looked for on a
+    schedule, downloaded on request."""
     return ChargerRefresher(regions.root, cfg.charger_refresh_days, cfg.charger_source_url)
 
 
@@ -325,6 +327,7 @@ async def amain() -> None:
     sync_server: SyncServer | None = None
     regions = make_region_manager(cfg)
     chargers = make_charger_refresher(cfg, regions)
+    map_updates = MapUpdateChecker(regions, cfg.charger_refresh_days)  # one option for both update checks
     tasks: list[asyncio.Task[None]] = []
     try:
         async with aiohttp.ClientSession() as session:
@@ -342,12 +345,20 @@ async def amain() -> None:
             except Exception:  # noqa: BLE001 - the regions are optional: never stop the add-on
                 logger.exception("Starting the offline map regions failed")
             try:
+                def announce(kind: str):
+                    async def send(message: str) -> None:  # one notification each: the second must not replace the first
+                        await ha.persistent_create(f"car_media_hub_updates_{kind}",
+                                                   "Car Media and Trips: update available", message)
+                    return send
+
+                chargers.on_update, map_updates.on_update = announce("chargers"), announce("maps")
+                await map_updates.start()
                 await chargers.start()
             except Exception:  # noqa: BLE001 - optional too
                 logger.exception("Starting the charger database refresh failed")
             sync_server = await start_sync(cfg, db, controller, regions)
 
-            runner = web.AppRunner(create_app(controller, regions, chargers), access_log=None)  # the UI polls api/status
+            runner = web.AppRunner(create_app(controller, regions, chargers, map_updates), access_log=None)  # the UI polls api/status
             await runner.setup()
             await web.TCPSite(runner, WEB_HOST, WEB_PORT).start()
             logger.info("Car Media and Trips started (web UI on port %d)", WEB_PORT)
@@ -417,6 +428,8 @@ async def amain() -> None:
             with contextlib.suppress(Exception):
                 await chargers.stop()
             with contextlib.suppress(Exception):
+                await map_updates.stop()
+            with contextlib.suppress(Exception):
                 await regions.stop()
     finally:
         for task in tasks:
@@ -427,6 +440,8 @@ async def amain() -> None:
             await sync_server.stop()
         with contextlib.suppress(Exception):
             await chargers.stop()
+        with contextlib.suppress(Exception):
+            await map_updates.stop()
         with contextlib.suppress(Exception):
             await regions.stop()
         if runner is not None:

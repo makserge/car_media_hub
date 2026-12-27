@@ -721,7 +721,8 @@ class LibraryIndex:
 
 
 def _json(status: int, payload: Any, headers: dict[str, str] | None = None) -> web.Response:
-    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    # UTF-8, not \uXXXX: the app reads at most 5 MB, and a big library with Cyrillic names passes that when escaped
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     resp = web.Response(status=status, body=body, content_type="application/json", charset="utf-8")
     resp.headers["Cache-Control"] = "no-store"
     for key, value in (headers or {}).items():
@@ -850,7 +851,9 @@ async def _list_files(request: web.Request) -> web.StreamResponse:
         entries = await request.app[_INDEX].listing()
     except LibraryUnavailable:
         return _unavailable()
-    return _json(200, [{"name": e.name, "size": e.size, "mtime": e.mtime, "sha256": None} for e in entries])
+    # the app reads the stream limit from the listing; without it, it takes the add-on for an old one and uses fewer
+    return _json(200, [{"name": e.name, "size": e.size, "mtime": e.mtime, "sha256": None} for e in entries],
+                 {MAX_STREAMS_HEADER: str(request.app[STREAMS].per_client)})
 
 
 def music_etag(size: int, mtime_ns: int) -> str:

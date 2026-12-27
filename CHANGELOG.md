@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.0.17
+
+- **No more manual review.** Everything that comes in (inbox, RSS, browser downloads) is checked by the same rules and added
+  to the library. A release that cannot be added now waits and is added by itself. The options `pending_timeout_hours`,
+  `pending_timeout_action` and `rss_auto_approve` are gone.
+  **Releases still waiting for review are added at the first scan after the update: discard the unwanted ones before.**
+  A track that reached the library while a release waited is not added a second time.
+- **Updates on request.** Newer charger registers and newer imported map files are looked for on a schedule and announced;
+  they are downloaded only when you press **Download update**. A failed download is not repeated by itself. Map files
+  imported with 0.0.16 or earlier have no stored address: import them once more to have them checked.
+- **Unfinished downloads of the embedded browser are no longer lost.** A download that gets no data for two minutes is continued
+  from where it stopped. **Stop** keeps what is there, with **Resume**, **Unpack what is there** (complete files of an
+  unfinished zip, rar or tar) and **Delete**. Pieces are deleted after 30 days without data, earlier when the disk is almost full.
+- **New icon:** the car of the car app, for the add-on and in the sidebar.
+- **Regions is now Maps and data.**
+- **RSS:** opened items have their own colour, downloaded ones are marked, and the date of the last check is shown.
+- **More compact interface.**
+- **Maps and data is a table.** One dense row per region with group, size, version, files, state on the car and quick
+  buttons; column heads sort it, chips filter by state (on the car, in progress, updates, needs attention), a row opens to all controls.
+- Fixed: a replaced map file with the same version still showed as installed. A car app that reports file hashes now gets
+  "older file" for it.
+- Fixed: files added to an inbox folder during an import were deleted unimported; albums whose names start with dots were
+  removed as hidden files; an empty new inbox folder was deleted; a failed feed request skipped a whole day; one large RSS
+  item blocked the others.
+- Fixed: EV settings sync for the 45 kWh battery and long operator names; large music libraries with non-Latin names exceeded
+  the car app's size limit; a short outage ended a map import; one read error marked a stored map file as damaged.
+- **Vehicle values of a parked car stay visible.** The sensors for SoC, range, odometer, energy, 12 V and temperatures keep the
+  last value, also from a late upload (`last_sample` says when it was). Charge state and drive state are text. The empty Vehicle page
+  lists what to set up in the car app.
+- Trips with estimated end values are marked on the pages and in the CSV (new columns `end_estimated`, `end_age_s` at the end).
+- Fixed, vehicle: the 30-day chart was blank for short drives; with `vehicle_raw_days` below 21 days late rows were lost (at least
+  22 days are kept now); a large upload blocked the add-on for a second or more.
+- Fixed, car app exchange: small music syncs used 3 streams instead of 6; with many regions a device report lost entries; a
+  pending removal was dropped while a file of the region was being hashed or imported.
+
 ## 0.0.16
 
 - **Downloads in the embedded browser are no longer cut off after three minutes.** The filtering proxy took the silence

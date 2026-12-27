@@ -7,10 +7,10 @@ configuration:
     description: A dedicated folder watched for new releases (archives or folders); everything in it is deleted (or moved to _processed) after import. Under /share or /media, but never /share or /media itself, and never containing or inside the library or staging folder.
   staging_dir:
     name: Staging directory
-    description: Working folder where releases are extracted and cleaned while awaiting your decision. Must not be the library folder (inside it only under a hidden dot folder). Keep it on the same storage as the library so approving is an instant move instead of a copy (the default /media/.car_media_hub/staging suits the default library /media/music).
+    description: Working folder where releases are extracted and cleaned before they are added to the library. Must not be the library folder (inside it only under a hidden dot folder). Keep it on the same storage as the library so adding is an instant move instead of a copy (the default /media/.car_media_hub/staging suits the default library /media/music).
   library_dir:
     name: Library directory
-    description: Where approved releases are moved. Each release becomes a sub-folder.
+    description: Where releases that passed the checks are moved. Each release becomes a sub-folder.
   scan_interval:
     name: Scan interval (seconds)
     description: How often the inbox is scanned for new entries.
@@ -34,13 +34,7 @@ configuration:
     description: Also remove every file located under a directory whose name contains Cyrillic characters.
   notify_service:
     name: Notify service
-    description: Optional mobile notify service without the "notify." prefix (for example mobile_app_pixel_8). Enables Approve/Decline action buttons.
-  pending_timeout_hours:
-    name: Pending timeout (hours)
-    description: Automatically decide on releases that wait longer than this many hours (see "Pending timeout action"). 0 disables the timeout.
-  pending_timeout_action:
-    name: Pending timeout action
-    description: What happens to a release that waited longer than the pending timeout - "decline" deletes it, "approve" moves it to the library.
+    description: Optional mobile notify service without the "notify." prefix (for example mobile_app_pixel_8).
   log_level:
     name: Log level
     description: Verbosity of the add-on log.
@@ -74,9 +68,6 @@ configuration:
   rss_max_items_per_scan:
     name: RSS releases per check
     description: Maximum number of new feed items downloaded per check.
-  rss_auto_approve:
-    name: Approve RSS releases automatically
-    description: Move cleaned RSS releases straight to the library without asking. Off by default.
   rss_allow_local_network:
     name: Allow RSS downloads from the local network
     description: Let file links of the feed point to addresses in your own network. Off by default. The feed address itself may always be local.
@@ -91,7 +82,7 @@ configuration:
     description: Folder with the offline map regions (one sub-folder per region with map.pmtiles, routing.tar, places.sqlite and manifest.json) that the car app downloads over the sync API. Must be below /share, /media, /config or /data/regions (the last one is left out of add-on backups; /share and /media are part of full backups, so large packs enlarge them) and must not be, contain or lie inside the library, staging or inbox folder. Default /share/car_media_hub/regions (Samba share "share").
   region_max_file_mb:
     name: Largest region file (MB)
-    description: Upper limit for one region file that you upload or import from a URL on the Regions page. Larger transfers are stopped. Uploads and imports also keep "Minimum free space (GB)" (min_free_space_gb) free on the disk and are aborted below it.
+    description: Upper limit for one region file that you upload or import from a URL on the Maps and data page. Larger transfers are stopped. Uploads and imports also keep "Minimum free space (GB)" (min_free_space_gb) free on the disk and are aborted below it.
   region_import_max_hours:
     name: Time limit of a region import (hours)
     description: One import from a URL is stopped after this many hours (the partial download is kept and resumes). 0 means no limit. Default 6.
@@ -108,14 +99,14 @@ configuration:
     name: Plain copy cache size (GB)
     description: Upper limit of all temporary plain copies together; the oldest are deleted first. A file larger than this is not unpacked. Default 12.
   charger_refresh_days:
-    name: Charger database refresh (days)
-    description: The add-on downloads the Bundesnetzagentur charging station register itself and builds the charger database for the car app this often (1-365 days; the car app then pulls it weekly). 0 turns the automatic refresh off (the button on the Regions page still works). Needs internet access. Default 7.
+    name: Update check (days)
+    description: How often the add-on looks for a newer charger register and newer imported map files (1-365 days). It only looks; you download on the Maps and data page. 0 turns the automatic check off. Needs internet access. Default 7.
   vehicle_export_enabled:
     name: Accept vehicle values from the car app
     description: Store the vehicle signals (state of charge, power, 12 V, temperatures ...) that the car app sends to POST /api/vehicle/samples (needs sync_enabled), publish them as sensor.car_media_hub_vehicle_* and show them on the Vehicle page. Default on.
   vehicle_raw_days:
     name: Keep raw vehicle samples (days)
-    description: Raw vehicle samples older than this are deleted every day; hourly minimum, mean and maximum are kept without limit. 7-3650, default 90.
+    description: Raw vehicle samples older than this are deleted every day; hourly minimum, mean and maximum are kept without limit. 7-3650, default 90; at least 22 days are always kept because the car app may send held-back rows that late.
   vehicle_statistics_import:
     name: Import vehicle history into Home Assistant statistics
     description: Hourly, import the stored vehicle history with its original time stamps as long-term statistics (ids car_media_hub:vehicle_*) so statistics-graph cards show back-filled data. Needs a Home Assistant version that accepts recorder/import_statistics from add-ons; if it is refused the add-on says so in its log and stops trying until its next start. Default off.

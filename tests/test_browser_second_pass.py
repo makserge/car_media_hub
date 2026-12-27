@@ -282,6 +282,7 @@ def test_image_is_debian_based_and_the_ha_config_is_complete():
     config = yaml.safe_load((ROOT / "config.yaml").read_text())
     assert config["timeout"] == 30
     assert "browser-profile/**" in config["backup_exclude"] and "browser-incoming/**" in config["backup_exclude"]
+    assert "browser-partial/**" in config["backup_exclude"] and "browser-salvage/**" in config["backup_exclude"]
     docker = (ROOT / "Dockerfile").read_text()
     assert "disable_non_proxied_udp" in (ROOT / "policy" / "cmh.json").read_text()
     assert "0711" in (ROOT / "run.sh").read_text()
@@ -495,46 +496,6 @@ async def test_reload_and_feed_items_are_no_gesture_but_clicks_and_typed_address
     with pytest.raises(br.BrowserError):  # no browser behind it here: the gesture is noted before the event is sent
         await browser.handle({"t": "key", "k": "down", "key": "a", "code": "KeyA", "vk": 65, "text": "a"})
     assert browser._gesture_until > time.monotonic()
-
-
-# ---------------------------------------------------------------- M4: manual_only survives the source
-def test_manual_only_is_decided_by_the_stored_flag_not_the_current_sources():
-    ctl = SimpleNamespace(sources=[])  # the browser source is switched off / removed
-    release = lambda report: SimpleNamespace(report=report)  # noqa: E731
-    assert Controller._manual_only(ctl, release({"source": "browser", "manual_only": True})) is True
-    assert Controller._manual_only(ctl, release({"source": "whatever", "manual_only": True})) is True
-    assert Controller._manual_only(ctl, release({"source": "browser"})) is True  # made before the flag existed
-    assert Controller._manual_only(ctl, release({"source": "rss"})) is False
-    assert Controller._manual_only(ctl, release(None)) is False
-
-
-def test_the_flag_is_written_when_the_release_is_created():
-    source = (ROOT / "app" / "car_media_hub" / "pipeline.py").read_text()
-    assert 'report["manual_only"] = True' in source
-    assert source.index('report["manual_only"] = True') < source.index('self.db.update(release_id, status="pending", report=report)')
-
-
-async def test_expire_pending_never_approves_a_manual_only_release_without_its_source():
-    class Rel(SimpleNamespace):
-        pass
-
-    pending = [Rel(id="a", name="A", created_at=0, report={"source": "browser", "manual_only": True}),
-               Rel(id="b", name="B", created_at=0, report={"source": "rss"})]
-    approved, declined = [], []
-
-    async def approve(rid):
-        approved.append(rid)
-
-    async def decline(rid):
-        declined.append(rid)
-
-    ctl = SimpleNamespace(
-        cfg=SimpleNamespace(pending_timeout_hours=1, pending_timeout_action="approve"), clock=lambda: 10 * 3600,
-        db=SimpleNamespace(list=lambda statuses, limit: pending), sources=[], _expiry_logged=set(), _space_warned=set(),
-        approve=approve, decline=decline)
-    ctl._manual_only = lambda release: Controller._manual_only(ctl, release)
-    await Controller.expire_pending(ctl)
-    assert approved == ["b"] and declined == []
 
 
 # ---------------------------------------------------------------- M5: kill until none are left

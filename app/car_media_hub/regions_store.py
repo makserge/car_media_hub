@@ -80,6 +80,10 @@ class VerifyError(Exception):
     """A stored object does not match its descriptor entry (the text is shown as the problem of the file)."""
 
 
+class ReadError(VerifyError):
+    """The file could not be read (an I/O error of the disk or share): says nothing about its content, try again later."""
+
+
 class _Aborted(Exception):
     """The worker was stopped, the file was deleted or it changed while it was read."""
 
@@ -412,7 +416,8 @@ def scan_paths(
     stop: Callable[[], bool] | None = None,
 ) -> Scan:
     """Read the parts in order in one pass: size and SHA-256 per part, the whole stream, and for gzip the unpacked size and
-    SHA-256 (output capped at ``max_out + 1``: a decompression bomb ends here). Raises :class:`VerifyError`."""
+    SHA-256 (output capped at ``max_out + 1``: a decompression bomb ends here). Raises :class:`VerifyError`
+    (:class:`ReadError` when the disk fails)."""
     whole = hashlib.sha256()
     out_digest = hashlib.sha256()
     out_size = 0
@@ -422,7 +427,7 @@ def scan_paths(
     try:
         total_expected = sum(os.stat(p).st_size for p in paths)
     except OSError as exc:
-        raise VerifyError(f"cannot read the file ({exc.strerror or exc})") from None
+        raise ReadError(f"cannot read the file ({exc.strerror or exc})") from None
     d = zlib.decompressobj(zlib.MAX_WBITS | 16) if gzip_mode else None
     try:
         for path in paths:
@@ -460,7 +465,7 @@ def scan_paths(
             sizes.append(size)
             shas.append(part.hexdigest())
     except OSError as exc:
-        raise VerifyError(f"cannot read the file ({exc.strerror or exc})") from None
+        raise ReadError(f"cannot read the file ({exc.strerror or exc})") from None
     if d is not None:
         try:
             tail = d.flush()

@@ -31,10 +31,12 @@ log = logging.getLogger(__name__)
 
 MAX_ROWS = 5000
 MAX_REASON_ITEMS = 100
+STORE_CHUNK = 100  # rows validated or stored in one go; the event loop runs in between
+APP_KEEPS_DAYS = 22  # the app holds unsent rows for 21 days (plus one of margin); it deletes them after any 200 answer
 PAST_LIMIT_S = 400 * 86400  # a row older than this is a wrong clock
 FUTURE_LIMIT_S = 86400  # ... and one newer than this too
 FRESH_AFTER_BATCH_S = 300  # a batch publishes the live sensors only when its newest row is this young
-UNAVAILABLE_AFTER_S = 900  # a sensor whose newest sample is older than this becomes "unavailable"
+UNAVAILABLE_AFTER_S = 900  # a momentary sensor whose newest sample is older than this becomes "unavailable"
 REPUBLISH_S = 600
 STATS_INTERVAL_S = 3600
 STATS_FIRST_DELAY_S = 60
@@ -61,6 +63,8 @@ class Spec:
     scale: float = 1.0  # published value = stored value * scale
     unit_class: str | None = None  # Home Assistant unit converter class, for the statistics metadata
     digits: int = 3
+    keep: bool = False  # still meaningful when the car is parked: the last value stays, whatever its age
+    states: tuple[str, ...] = ()  # names of the codes 0, 1, 2 ... of a state signal (never averaged)
 
     @property
     def total(self) -> bool:
@@ -68,36 +72,40 @@ class Spec:
 
 
 _SPEC_LIST = (
-    Spec("soc", "soc", "SoC", "%", "battery", "measurement", 0, 100),
-    Spec("soc_bms", "soc_bms", "SoC (BMS)", "%", "battery", "measurement", 0, 100),
+    Spec("soc", "soc", "SoC", "%", "battery", "measurement", 0, 100, keep=True),
+    Spec("soc_bms", "soc_bms", "SoC (BMS)", "%", "battery", "measurement", 0, 100, keep=True),
     Spec("hv_kw", "hv_power", "HV battery power", "kW", "power", "measurement", -400, 400, unit_class="power"),
     Spec("hv_v", "hv_voltage", "HV battery voltage", "V", "voltage", "measurement", 0, 1000, unit_class="voltage"),
     Spec("hv_a", "hv_current", "HV battery current", "A", "current", "measurement", -1500, 1500,
          unit_class="electric_current"),
     Spec("hv_t_min", "hv_temp_min", "HV battery temperature min", DEGC, "temperature", "measurement", -60, 150,
-         unit_class="temperature"),
+         unit_class="temperature", keep=True),
     Spec("hv_t_max", "hv_temp_max", "HV battery temperature max", DEGC, "temperature", "measurement", -60, 150,
-         unit_class="temperature"),
+         unit_class="temperature", keep=True),
     Spec("cell_v_min", "cell_v_min", "Cell voltage min", "mV", "voltage", "measurement", 0, 6000,
          unit_class="voltage"),
     Spec("cell_v_max", "cell_v_max", "Cell voltage max", "mV", "voltage", "measurement", 0, 6000,
          unit_class="voltage"),
     Spec("cell_v_delta", "cell_v_delta", "Cell voltage spread", "mV", None, "measurement", 0, 6000),
-    Spec("v12", "v12", "12 V battery voltage", "V", "voltage", "measurement", 0, 20, unit_class="voltage"),
-    Spec("v12_soc", "v12_soc", "12 V battery charge", "%", "battery", "measurement", 0, 100),
+    Spec("v12", "v12", "12 V battery voltage", "V", "voltage", "measurement", 0, 20, unit_class="voltage",
+         keep=True),
+    Spec("v12_soc", "v12_soc", "12 V battery charge", "%", "battery", "measurement", 0, 100, keep=True),
     Spec("speed", "speed", "Speed", "km/h", "speed", "measurement", 0, 300, unit_class="speed"),
     Spec("odo", "odometer", "Odometer", "km", "distance", "total_increasing", 0, 5_000_000,
-         unit_class="distance"),
+         unit_class="distance", keep=True),
     Spec("temp_out", "outside_temp", "Outside temperature", DEGC, "temperature", "measurement", -60, 150,
-         unit_class="temperature"),
-    Spec("range", "range", "Range", "km", "distance", "measurement", 0, 2000, unit_class="distance"),
+         unit_class="temperature", keep=True),
+    Spec("range", "range", "Range", "km", "distance", "measurement", 0, 2000, unit_class="distance", keep=True),
     Spec("chg_kw", "charge_power", "Charge power", "kW", "power", "measurement", -400, 400, unit_class="power"),
     Spec("e_in_wh", "energy_in", "Energy in", "kWh", "energy", "total_increasing", 0, 1e12, scale=0.001,
-         unit_class="energy"),
+         unit_class="energy", keep=True),
     Spec("e_out_wh", "energy_out", "Energy out", "kWh", "energy", "total_increasing", 0, 1e12, scale=0.001,
-         unit_class="energy"),
-    Spec("charge_state", "charge_state", "Charge state", None, None, None, 0, 255, digits=0),
-    Spec("drive_state", "drive_state", "Drive state", None, None, None, 0, 255, digits=0),
+         unit_class="energy", keep=True),
+    # the codes of the app's ChargeState and DriveState (SignalCatalogue.kt)
+    Spec("charge_state", "charge_state", "Charge state", None, None, None, 0, 255, digits=0,
+         states=("unplugged", "plugged in", "AC charging", "DC charging", "charged", "fault")),
+    Spec("drive_state", "drive_state", "Drive state", None, None, None, 0, 255, digits=0,
+         states=("off", "accessory", "ready")),
 )
 SPECS: dict[str, Spec] = {s.key: s for s in _SPEC_LIST}
 
@@ -119,6 +127,14 @@ def scaled(spec: Spec, value: float) -> float | int:
     return int(out) if spec.digits == 0 else out
 
 
+def shown(spec: Spec, value: float) -> float | int | str:
+    """The value as people see it: the scaled number, or the name of a state code (``code 9`` for an unknown one)."""
+    out = scaled(spec, value)
+    if not spec.states:
+        return out
+    return spec.states[int(out)] if 0 <= out < len(spec.states) else f"code {out}"
+
+
 # -- validation ----------------------------------------------------------------------------------
 
 
@@ -132,7 +148,7 @@ def validate_row(raw: Any, now: float, oldest: float) -> tuple[float, dict[str, 
     if ts < now - PAST_LIMIT_S or ts > now + FUTURE_LIMIT_S:
         raise Invalid("t is outside the accepted window (400 days back, 1 day ahead)")
     if ts < oldest:
-        raise Invalid("t is older than the retention period (vehicle_raw_days)")
+        raise Invalid("t is older than the retention period (vehicle_raw_days, at least 22 days)")
     values: dict[str, float] = {}
     for key, spec in SPECS.items():
         value = raw.get(key)
@@ -155,11 +171,13 @@ def build_sensor(spec: Spec, vehicle: str, vehicle_slug: str, t_ts: float, value
                  after_batch: bool) -> tuple[str, Any, dict[str, Any]] | None:
     """``(entity_id, state, attributes)`` of one live sensor or None when nothing is to be published.
 
-    After a batch only a young sample (< 5 min) is published, so a back-filled old batch never shows up as the
-    current value; the periodic republish keeps the value up to 15 min and then says ``unavailable``.
+    A signal that stays meaningful when the car is parked (``Spec.keep``: SoC, range, odometer ...) is published with its
+    last value whatever its age, ``last_sample`` tells when that was. A momentary one (speed, power, states ...) is
+    published after a batch only when the sample is young (< 5 min), so a back-filled old batch never shows up as the
+    current value; the periodic republish keeps it up to 15 min and then says ``unavailable``.
     """
     age = now - t_ts
-    if after_batch and age > FRESH_AFTER_BATCH_S:
+    if after_batch and not spec.keep and age > FRESH_AFTER_BATCH_S:
         return None
     attrs: dict[str, Any] = {
         "friendly_name": f"Vehicle {spec.name}" if not vehicle_slug else f"Vehicle {vehicle} {spec.name}",
@@ -171,7 +189,9 @@ def build_sensor(spec: Spec, vehicle: str, vehicle_slug: str, t_ts: float, value
         attrs["device_class"] = spec.device_class
     if spec.state_class:
         attrs["state_class"] = spec.state_class
-    state: Any = "unavailable" if age > UNAVAILABLE_AFTER_S else scaled(spec, value)
+    state: Any = "unavailable" if not spec.keep and age > UNAVAILABLE_AFTER_S else shown(spec, value)
+    if spec.states and state != "unavailable":
+        attrs["code"] = scaled(spec, value)
     return entity_id(spec, vehicle_slug), state, attrs
 
 
@@ -248,8 +268,14 @@ class VehicleService:
     def vehicle_slug(self, vehicle: str) -> str:
         return "" if vehicle == self.primary(vehicle) else slug(vehicle)
 
+    @property
+    def keep_days(self) -> int:
+        """Days raw samples are kept: ``vehicle_raw_days``, but not less than the app may hold unsent rows. An hour whose
+        samples are pruned while more of its rows can still arrive would get a wrong hourly value for ever."""
+        return max(self.raw_days, APP_KEEPS_DAYS)
+
     def oldest_accepted(self, now: float) -> float:
-        return float(int((now - self.raw_days * 86400) // 3600) * 3600)
+        return float(int((now - self.keep_days * 86400) // 3600) * 3600)
 
     # -- live sensors
     def sensors(self, after_batch: bool = False) -> list[tuple[str, Any, dict[str, Any]]]:
@@ -336,7 +362,7 @@ class VehicleService:
                     groups.setdefault((vehicle, key), []).append(row)
                 for (vehicle, key), rows in groups.items():
                     spec = SPECS.get(key)
-                    if spec is None:
+                    if spec is None or spec.states:  # the mean of state codes says nothing
                         continue
                     baseline = self.db.vehicle_baseline(vehicle, key) if spec.total else None
                     vs = self.vehicle_slug(vehicle)
@@ -360,9 +386,9 @@ class VehicleService:
             return sent
 
     def prune(self) -> int:
-        """Drop raw samples older than ``vehicle_raw_days``; the hourly aggregates stay."""
+        """Drop raw samples older than :attr:`keep_days`; the hourly aggregates stay."""
         try:
-            return self.db.prune_vehicle_samples(self._clock() - self.raw_days * 86400)
+            return self.db.prune_vehicle_samples(self._clock() - self.keep_days * 86400)
         except Exception:
             log.exception("Vehicle samples: pruning failed")
             return 0
@@ -436,6 +462,20 @@ def is_vehicle_path(path: str) -> bool:
     return path == "/api/vehicle/samples"
 
 
+async def store_rows(db: Database, vehicle: str, rows: list[tuple[float, dict[str, float]]]) -> tuple[int, int]:
+    """``db.add_vehicle_rows`` in chunks, so a long backlog does not stall music, map transfers and the web page.
+
+    Everything stays on the event-loop thread (the connection belongs to it) and no transaction is open while other tasks
+    run. Every chunk leaves correct hourly values; after an interruption the app sends the batch again, which is idempotent.
+    """
+    stored = updated = 0
+    for i in range(0, len(rows), STORE_CHUNK):
+        new, old = db.add_vehicle_rows(vehicle, rows[i:i + STORE_CHUNK])
+        stored, updated = stored + new, updated + old
+        await asyncio.sleep(0)
+    return stored, updated
+
+
 async def _post_samples(request: web.Request) -> web.StreamResponse:
     service: VehicleService = request.app[_SERVICE]
     if not service.enabled:
@@ -467,6 +507,8 @@ async def _post_samples(request: web.Request) -> web.StreamResponse:
     errors: list[dict[str, Any]] = []
     rejected = 0
     for index, item in enumerate(rows):
+        if index % STORE_CHUNK == STORE_CHUNK - 1:
+            await asyncio.sleep(0)
         try:
             ts, values = validate_row(item, now, oldest)
         except Invalid as exc:
@@ -479,7 +521,7 @@ async def _post_samples(request: web.Request) -> web.StreamResponse:
     newest: float | None = None
     if good:
         service.primary(vehicle)
-        stored, updated = service.db.add_vehicle_rows(vehicle, sorted(good.items()))
+        stored, updated = await store_rows(service.db, vehicle, sorted(good.items()))
         newest = max(good)
         service.publish_soon(after_batch=True)
         log.info("Vehicle samples (%s): %d stored, %d updated, %d rejected, batch %s",
@@ -508,7 +550,7 @@ async def _get_samples(request: web.Request) -> web.StreamResponse:
     if vehicle is None:
         return _json(200, {"vehicle": None, "key": key, "points": []})
     spec = SPECS[key]
-    points = db.vehicle_series(vehicle, key, since, until, step)
+    points = db.vehicle_series(vehicle, key, since, until, step, last=bool(spec.states))
     return _json(200, {"vehicle": vehicle, "key": key, "unit": spec.unit, "count": len(points),
                        "points": [{"t": iso(t), "v": scaled(spec, v)} for t, v in points]})
 
@@ -521,4 +563,5 @@ def register_vehicle_routes(app: web.Application, service: VehicleService) -> No
 
 
 __all__ = ["MAX_BODY_BYTES", "MAX_ROWS", "SPECS", "VehicleService", "build_sensor", "build_statistics",
-           "install_lovelace", "is_vehicle_path", "register_vehicle_routes", "republish_loop", "validate_row"]
+           "install_lovelace", "is_vehicle_path", "register_vehicle_routes", "republish_loop", "shown", "store_rows",
+           "validate_row"]

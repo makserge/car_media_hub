@@ -43,8 +43,8 @@ updates and rebuilds. Region files live in `/share/car_media_hub/regions` and ar
 
 From 0.0.4 the add-on has two more options, `charger_refresh_days` (default 7, 0 = off) and `charger_source_url` (empty). New options
 need the updated `config.yaml` and `translations/` copied too (step 3), and the add-on **Update/Rebuild** so Home Assistant re-reads the
-schema; the defaults apply without any change in the options tab. The charger database is then built by the add-on about 2 minutes after
-the start (see the Regions page); no file has to be copied by hand any more.
+schema; the defaults apply without any change in the options tab. The add-on looks for a charger register about 2 minutes after the start;
+press **Download** on the **Maps and data** page to build the database. No file has to be copied by hand.
 
 ## 3. Install on a different Home Assistant (first time)
 
@@ -61,14 +61,14 @@ the start (see the Regions page); no file has to be copied by hand any more.
    (port 8099 inside the add-on) is opened from the add-on's **Open Web UI** / sidebar entry.
 6. In the car app: *Settings → Home Assistant sync* needs the address `http://<ha-address>:8100` and the same token;
    *Settings → Offline data* needs the map server address (the same URL). The app starts to report its regions to
-   the add-on, which lists the car under *Regions → Car app devices*.
+   the add-on, which lists the car under *Maps and data → Car app devices*.
 7. Regions: copy the region folders into `/share/car_media_hub/regions/<id>/` (`map.pmtiles`, `places.sqlite`,
    `manifest.json`; a routing group such as `germany/routing.tar`) and press **Rescan**, or import from a URL on the
-   Regions page. Files are offered to the car once they are hashed and unchanged for 30 seconds.
+   Maps and data page. Files are offered to the car once they are hashed and unchanged for 30 seconds.
 
 ## 4. Check which code is running (build stamp)
 
-The Regions page ends with a grey footer line: `build <id> · started <time> · v<version>`; the same data is in the
+The Maps and data page ends with a grey footer line: `build <id> · started <time> · v<version>`; the same data is in the
 `build` key of `/regions/api/list` and `/api/regions/devices`. The id is the first 10 hex characters of a SHA-256 over
 all `*.py` files of the add-on.
 

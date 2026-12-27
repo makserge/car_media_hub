@@ -32,7 +32,7 @@ except ImportError:  # Windows
 
 from car_media_hub.browser_proc import kill_user_processes
 from car_media_hub.config import ARCHIVE_EXTS
-from car_media_hub.names import is_hidden_entry
+from car_media_hub.names import MACOSX_DIR, is_hidden_entry
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,7 @@ MAX_ENTRIES = 100_000
 _CHUNK = 1 << 20
 _SEVENZIP_TIMEOUT = 6 * 3600
 _BSDTAR_TIMEOUT = 6 * 3600
+_SAME_MOMENT = 0.05  # seconds; file times are only as fine as the kernel's clock tick
 _WATCH_INTERVAL = 0.5  # seconds between two checks of a running external extractor
 EXTRACT_USER = "extract"  # created in the Dockerfile (uid 1011): no shell, no home, owns nothing
 EXTRACT_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}  # nothing from the add-on's environment
@@ -87,6 +88,10 @@ class ExtractionNoSpace(ArchiveError):
     def __init__(self, message: str, needed: int | None = None) -> None:
         super().__init__(message)
         self.needed = needed
+
+
+class _CutOff(ArchiveError):
+    """An archive that is known to end early was read up to its end."""
 
 
 @dataclass
@@ -585,11 +590,12 @@ def _watch_problem(dest: Path, budget: ExtractionBudget) -> ArchiveError | None:
 
 
 def _run_extractor(command: list[str], dest: Path, budget: ExtractionBudget, label: str,
-                   ids: tuple[int, int] | None = None, fds: tuple[int, ...] = ()) -> str:
+                   ids: tuple[int, int] | None = None, fds: tuple[int, ...] = (), cut_off: bool = False) -> str:
     """Run an external extractor and stop it as soon as ``dest`` outgrows the budget.
 
     The listing the extractor is validated against is only what the archive claims; this bounds
-    what is really written, so a lying archive cannot fill the disk. Returns the tool's output.
+    what is really written, so a lying archive cannot fill the disk. Returns the tool's output. With ``cut_off``
+    (the archive is known to end early) exit code 1 raises :class:`_CutOff`.
     """
     deadline = time.monotonic() + _BSDTAR_TIMEOUT
     with tempfile.TemporaryFile() as log:
@@ -623,6 +629,8 @@ def _run_extractor(command: list[str], dest: Path, budget: ExtractionBudget, lab
             raise ExtractionNoSpace(f"{label}: no space left on device")
         if label == "bsdtar" and re.search(r"passphrase|password|encrypted", text, re.IGNORECASE):
             raise ArchiveError("password-protected archive")
+        if cut_off and proc.returncode == 1:
+            raise _CutOff("the archive ends early")
         tail = text.splitlines()[-3:]
         raise ArchiveError(f"{label} exited with code {proc.returncode}: {' | '.join(tail)}")
     return text
@@ -663,7 +671,8 @@ def _bsdtar_exe() -> str | None:
     return shutil.which(os.environ.get(BSDTAR_ENV) or "bsdtar")
 
 
-def _run_bsdtar(args: list[str], ids: tuple[int, int] | None = None, fds: tuple[int, ...] = ()) -> str:
+def _run_bsdtar(args: list[str], ids: tuple[int, int] | None = None, fds: tuple[int, ...] = (), cut_off: bool = False) -> str:
+    """Run bsdtar and return its output. ``cut_off``: the archive is known to end early, so exit code 1 is expected."""
     exe = _bsdtar_exe()
     if exe is None:
         raise ArchiveError(("bsdtar is not installed in this image, so this release was marked as failed; "
@@ -686,18 +695,22 @@ def _run_bsdtar(args: list[str], ids: tuple[int, int] | None = None, fds: tuple[
         text = (proc.stderr or proc.stdout or "").strip()
         if re.search(r"passphrase|password|encrypted", text, re.IGNORECASE):
             raise ArchiveError("password-protected archive")
+        if cut_off and proc.returncode == 1:
+            return proc.stdout
         tail = text.splitlines()[-3:]
         raise ArchiveError(f"bsdtar exited with code {proc.returncode}: {' | '.join(tail)}")
     return proc.stdout
 
 
-def _validate_bsdtar_listing(archive: Path, budget: ExtractionBudget) -> None:
-    """List the archive with ``bsdtar -tvf`` and allow only regular files and directories."""
+def _validate_bsdtar_listing(archive: Path, budget: ExtractionBudget, cut_off: bool = False) -> list[str]:
+    """List the archive with ``bsdtar -tvf`` and allow only regular files and directories. Returns the path parts of the
+    last file in it."""
     # --numeric-owner: uid/gid are printed as numbers, so no archive text sits before the size
     with _opened_archive(archive) as (arg, ids, fds):
-        output = _run_bsdtar(["--numeric-owner", "-tvf", arg], ids, fds)
+        output = _run_bsdtar(["--numeric-owner", "-tvf", arg], ids, fds, cut_off)
     listing = _Budget(limit=budget.limit)
     declared = 0
+    last: list[str] = []
     for line in output.splitlines():
         if not line.strip():
             continue
@@ -707,11 +720,13 @@ def _validate_bsdtar_listing(archive: Path, budget: ExtractionBudget) -> None:
         name = match["name"]
         if match["mode"][0] not in "-d":
             raise ArchiveError(f"link or special entry not allowed: {name!r}")
-        _entry_parts(name)
+        parts = _entry_parts(name)
         listing.add_entry()
         if match["mode"][0] == "-":
+            last = parts
             declared += int(match["size"])
             budget.check_declared(declared)
+    return last
 
 
 def _extract_bsdtar(archive: Path, dest: Path, budget: ExtractionBudget) -> None:
@@ -809,6 +824,49 @@ def safe_extract(archive: Path, dest: Path, budget: ExtractionBudget | None = No
         _verify_tree(dest, budget)
 
 
+def salvage(archive: Path, name: str, dest: Path, budget: ExtractionBudget | None = None) -> int:
+    """Extract the complete files of an archive whose end is missing (an unfinished download) into the new folder
+    ``dest``; returns how many there are. ``name`` is the archive's real name.
+
+    bsdtar reads zip, rar and tar from the front, so everything before the cut comes out. The file at the cut does
+    not, but its size proves nothing (bsdtar fills it up to the full size), so the last file of the listing is always
+    dropped. When its name is printed differently (bsdtar escapes odd characters), every file written in the last moment
+    goes instead: ``-m`` keeps the time of writing as the file time, but several small files can share it.
+    """
+    ext = _archive_suffix(Path(name))
+    if ext == ".7z":
+        raise ArchiveError("an unfinished .7z archive cannot be unpacked: its table of contents is at the end")
+    if ext is None:
+        raise ArchiveError(f"unsupported archive type: {name}")
+    if budget is None:
+        budget = ExtractionBudget.for_destination(dest)
+    last = _validate_bsdtar_listing(archive, budget, cut_off=True)
+    exe = _bsdtar_exe()
+    dest.mkdir(parents=True)
+    with _opened_archive(archive) as (arg, ids, fds):
+        old_mode = _give_dest(dest, ids)
+        try:
+            _run_extractor([exe, "-xmf", arg, "-C", os.fspath(dest), "--no-same-owner", "--no-same-permissions"],
+                           dest, budget, "bsdtar", ids, fds, cut_off=True)
+            whole = True
+        except _CutOff:
+            whole = False
+        finally:
+            _reclaim(dest, ids, old_mode)
+    _verify_tree(dest, budget)
+    files = {Path(root) / f: os.lstat(os.path.join(root, f)).st_mtime for root, _dirs, names in os.walk(dest) for f in names}
+    if files and not whole:
+        cut = dest.joinpath(*last)
+        newest = max(files.values())
+        for path in [cut] if cut in files else [p for p, t in files.items() if newest - t < _SAME_MOMENT]:
+            path.unlink()
+            del files[path]
+    count = sum(1 for f in files if not is_hidden_entry(f.name))
+    if not count:
+        raise ArchiveError("no complete file is in the part that was downloaded")
+    return count
+
+
 def _stem(path: Path) -> str:
     ext = _archive_suffix(path) or ""
     return path.name[: len(path.name) - len(ext)] or path.name
@@ -831,7 +889,7 @@ def _visible_files(root: Path):
     """
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not is_hidden_entry(d)]
-        yield dirpath, [f for f in filenames if not f.startswith(".")]
+        yield dirpath, [f for f in filenames if f == MACOSX_DIR or not is_hidden_entry(f)]
 
 
 def extract_nested(root: Path, max_depth: int = 1, budget: ExtractionBudget | None = None) -> int:

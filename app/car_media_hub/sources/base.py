@@ -33,8 +33,6 @@ class Source(ABC):
 
     name: str
     type_name: ClassVar[str] = ""  # set by @register_source
-    auto_approve: bool = False  # approve releases without asking
-    manual_only: bool = False  # releases are never approved without a person (no auto_approve, no pending timeout approval)
     notify_empty: bool = True  # post a "nothing new" notification for empty releases
     # True when a deferred candidate is offered again at every poll until it is gone (the inbox):
     # the controller then forgets its free-space need as soon as it is no longer offered
@@ -61,10 +59,10 @@ class Source(ABC):
             "name": self.name,
             "type": self.type_name or type(self).__name__.lower(),
             "last_poll_at": None,
+            "last_success_at": None,  # the last check that worked (last_poll_at may have failed)
             "next_poll_at": None,
             "last_result": None,
             "waiting_for_space": False,
-            "auto_approve": self.auto_approve,
         }
 
     def cancel(self) -> bool:

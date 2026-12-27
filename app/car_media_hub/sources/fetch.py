@@ -262,7 +262,8 @@ async def download_file(
     ``progress(received, total_or_None)`` is called at most every 0.5 s and once at the end;
     ``cancel`` (checked per chunk) raises :class:`DownloadCancelled`; the free space of
     ``folder`` is kept above ``min_free`` (:class:`NoSpaceError`, also raised when a write hits a full disk
-    or quota: never retried, never a failure). A body shorter than its
+    or quota: never retried, never a failure; its ``needed`` is the free space this file takes, as far
+    as known, plus ``min_free``). A body shorter than its
     Content-Length is retried; an HTML page where a file was expected is permanent. With
     ``name_from_response`` ``name`` is only a hint (its folder part is kept): the final file name
     comes from Content-Disposition, the final URL or the Content-Type (see ``_response_name``).
@@ -295,6 +296,7 @@ async def download_file(
         final = dest
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled(name)
+        await asyncio.to_thread(part.unlink, missing_ok=True)  # an earlier attempt must not count as used space
         await asyncio.to_thread(ensure_free, folder, 0, min_free)
         async with client.get(url, timeout=DOWNLOAD_TIMEOUT, headers=headers) as resp:
             client.check_status(resp, url)
@@ -307,6 +309,8 @@ async def download_file(
             if expected is not None and expected > max_bytes:
                 raise PermanentError(f"{name} is larger than expected ({max_bytes} bytes)")
             try:
+                if expected is not None:
+                    await asyncio.to_thread(ensure_free, folder, expected, min_free)
                 out = await asyncio.to_thread(part.open, "wb")
                 try:
                     buf = bytearray()
@@ -330,12 +334,16 @@ async def download_file(
                         await asyncio.to_thread(_write_and_hash, out, bytes(buf), digest)
                 finally:
                     await asyncio.to_thread(out.close)
+            except NoSpaceError as exc:
+                exc.needed = min_free + max(expected or 0, received)
+                raise
             except OSError as exc:
                 # a full disk or quota is a wait for space, not a network error: retrying would fill the
                 # disk again and, after three tries, count the release as failed (min_free 0 = no check)
                 if is_no_space_error(exc):
                     raise NoSpaceError(
-                        f"the disk is full while writing {name} ({human_bytes(received)} received): {exc}"
+                        f"the disk is full while writing {name} ({human_bytes(received)} received): {exc}",
+                        needed=min_free + max(expected or 0, received),
                     ) from exc
                 raise
         if expected is not None and received != expected:

@@ -98,7 +98,7 @@ def chromium_args(binary: str, profile: Path | str, *, headless: bool, sandbox: 
         "--test-type", "--disable-infobars", "--force-color-profile=srgb", "--enable-features=OverlayScrollbar",
         "--disable-smooth-scrolling", "--disable-background-networking", "--disable-sync", "--disable-component-update",
         "--disable-breakpad", "--disable-crash-reporter", "--disable-domain-reliability", "--disable-print-preview",
-        "--disable-features=Translate,MediaRouter,BackForwardCache,DnsOverHttps",
+        "--disable-features=Translate,MediaRouter,BackForwardCache,DnsOverHttps,ParallelDownloading",
         # WebRTC may only use the proxy (no direct UDP / STUN / TURN to the LAN); the value belongs on the switch itself.
         # mDNS hiding of local addresses stays on (it is not disabled above).
         f"--force-webrtc-ip-handling-policy={WEBRTC_POLICY}", f"--webrtc-ip-handling-policy={WEBRTC_POLICY}",

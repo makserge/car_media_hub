@@ -6,8 +6,8 @@ all their traffic goes through a local filtering proxy that refuses private, loc
 addresses, and the Chromium sandbox is required: without it the browser starts only with the explicit option
 browser_allow_unsandboxed. Chromium is started on demand
 and stopped after a while without a viewer. Downloads need a click or key press of the viewer, must be
-archives, are saved into a private folder and handed to the "browser" inbox source only when complete;
-that source is never auto-approved. The page's picture arrives as JPEG frames
+archives, are saved into a private folder and handed to the "browser" inbox source only when complete
+(unfinished ones: see :mod:`car_media_hub.browser_resume`). The page's picture arrives as JPEG frames
 (DevTools ``Page.startScreencast``); mouse and keyboard events of the viewer are sent back with
 ``Input.dispatch*``. Everything goes through one DevTools connection to Chromium on 127.0.0.1.
 """
@@ -37,6 +37,7 @@ from .browser_proc import (
     popen_drop_kwargs, ensure_sticky_dir, foreign_profile_entry, prepare_incoming, prepare_profile, read_small_file, unprivileged_user,
 )
 from .browser_proxy import FilteringProxy
+from .browser_resume import ResumeMixin
 from .config import ARCHIVE_EXTS
 from .session_guard import SESSION_GUARD_TAG
 from .link_resolver import Resolution, SafeFetcher, is_ad_url, is_consent_url, resolve_link, unwrap_fully
@@ -264,7 +265,7 @@ def find_binary() -> str | None:
     return None
 
 
-class EmbeddedBrowser:
+class EmbeddedBrowser(ResumeMixin):
     def __init__(self, controller: Any) -> None:
         self.controller = controller
         self._lock = asyncio.Lock()
@@ -317,6 +318,7 @@ class EmbeddedBrowser:
         self._seen_frames: dict[tuple[int, int] | None, bytes] = {}  # the last moving frame of each size
         self._item: tuple[str, str] | None = None  # (rss source name, item id) the downloads belong to
         self._idle_since = time.time()
+        self._resume_after_stop = False  # the session limit ended the browser, not the viewer: downloads go on by themselves
         self.url = ""
         self.title = ""
         # empty while there is one tab; else one entry per tab (TAB_FIELDS), None at the place of the shown one
@@ -326,6 +328,7 @@ class EmbeddedBrowser:
         self._making_tab = False
         self.downloads: dict[str, dict[str, Any]] = {}
         self._dl_names: dict[str, str] = {}  # guid -> safe file name of a download that was let through
+        self._init_resume()
         self.unavailable = ""  # why the browser cannot run here at all (set by a start that found it out)
         self._picture_wait = False  # a check "did the viewers get a picture?" is waiting
         self._fetch = SafeFetcher()  # how the add-on looks into a feed link (replaced in tests)
@@ -357,7 +360,7 @@ class EmbeddedBrowser:
         shown = {"url": self.url, "title": self.title}
         tabs = [shown if tab is None else {"url": tab["url"], "title": tab["title"]} for tab in self._tabs]
         return {"t": "state", "url": self.url, "title": self.title, "tabs": tabs, "tab": self._tab_index,
-                "downloads": list(self.downloads.values())[-8:]}
+                "downloads": self.rows()}
 
     async def _cmd(self, method: str, params: dict[str, Any] | None = None, page: bool = True) -> dict[str, Any]:
         if not self._cdp:
@@ -838,6 +841,7 @@ class EmbeddedBrowser:
         version = await self._cdp.send("Browser.getVersion")
         log.debug("browser: running %s", version.get("product", "an unknown Chromium"))
         agent = str(version.get("userAgent", "")).replace("HeadlessChrome", "Chrome")
+        self._agent = agent
         if agent:
             override: dict[str, Any] = {"userAgent": agent, "acceptLanguage": "en-US,en"}
             full = str(version.get("product", "")).split("/")[-1]
@@ -1020,6 +1024,8 @@ class EmbeddedBrowser:
             await proxy.stop()
         # helpers that left their process group (or outlived Chromium) must not stay behind
         await asyncio.to_thread(kill_user_processes, self._ids)
+        self._chromium_gone(self._resume_after_stop)
+        self._resume_after_stop = False
         for viewer in self._viewers:
             viewer.push_text(json.dumps({"t": "closed"}))
 
@@ -1027,8 +1033,10 @@ class EmbeddedBrowser:
         """Stop Chromium once nobody has looked at it for a while and no download runs."""
         while self._alive():
             await asyncio.sleep(30)
+            self._check_stalls()
             if time.monotonic() - self._started_at > MAX_LIFETIME_SECONDS:
                 log.info("browser: session limit reached, stopping (it starts again on the next use)")
+                self._resume_after_stop = True
                 await self.stop()
                 return
             if self._viewers or any(d["state"] == "running" for d in self.downloads.values()):
@@ -1037,6 +1045,8 @@ class EmbeddedBrowser:
                 log.info("browser: idle, stopping")
                 await self.stop()
                 return
+        if not self._alive():  # Chromium ended by itself
+            self._chromium_gone()
 
     # ---- DevTools events (called from the reader: only schedule work, never wait for an answer)
     def _on_event(self, method: str, params: dict[str, Any], session: str | None) -> None:
@@ -1147,6 +1157,8 @@ class EmbeddedBrowser:
                 return
             guid = item["id"]
             item["received"], item["total"] = int(params.get("receivedBytes", 0)), max(0, int(params.get("totalBytes", 0)))
+            if params.get("state") != "canceled":
+                self._moved(guid, item["received"], item["total"])
             now = time.time()
             if now - item["t"] >= 1.0:  # smoothed speed in bytes per second, for the estimated time left
                 instant = max(0.0, (item["received"] - item["r"]) / (now - item["t"]))
@@ -1159,10 +1171,13 @@ class EmbeddedBrowser:
                 self._spawn(self._finish_download(guid))
             elif state == "canceled":
                 if item["state"] == "running":
-                    item["state"] = "canceled"
-                item["ended"] = time.time()
+                    self._chromium_ended(guid)
+                else:
+                    item["ended"] = time.time()
             elif item["state"] == "running" and (item["received"] > limit or item["total"] > limit):
                 item["note"] = f"larger than max_release_size_mb ({self.cfg.max_release_size_mb} MB)"
+                if guid in self._live:
+                    self._live[guid]["mode"] = "drop"
                 self._spawn(self._cancel_quietly(guid))
             self._broadcast(self._status())
         elif method in ("Target.targetDestroyed", "Target.detachedFromTarget"):
@@ -1286,10 +1301,9 @@ class EmbeddedBrowser:
         else:
             self._gesture_until = 0.0  # one download per click: the next one needs the next click
             self._dl_names[guid] = name or ""
+            self._track(guid, name or "", str(params.get("url", "")))
             log.info("browser: download %s started (%s)", name, params.get("url", ""))
-        if len(self.downloads) > 50:  # the list of old rows must not grow for ever
-            for old in list(self.downloads)[:-30]:
-                self.downloads.pop(old, None)
+        self._prune_rows()
         self._broadcast(self._status())
 
     async def _cancel_quietly(self, guid: str) -> None:
@@ -1298,13 +1312,13 @@ class EmbeddedBrowser:
         except (BrowserError, asyncio.TimeoutError) as exc:
             log.debug("browser: cancelling %s failed: %s", guid, exc)
 
-    def _hand_over(self, guid: str, name: str) -> Path:
+    def _hand_over(self, guid: str, name: str, source: Path | None = None) -> Path:
         """Blocking: copy the finished file from the browser user's private folder into the "browser" inbox as a root-owned
         file (opened without following links: the browser user owns the source folder and could swap the file for a link),
         under a temporary name, then rename it. The source is deleted."""
         if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", guid) or not name:
             raise ValueError("bad download id")
-        source = Path(self.cfg.browser_incoming_dir) / guid
+        source = source or Path(self.cfg.browser_incoming_dir) / guid
         ready = Path(self.cfg.browser_ready_dir)
         limit = int(self.cfg.max_release_size_mb) * 1024 * 1024
         fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -1359,6 +1373,7 @@ class EmbeddedBrowser:
         name = self._dl_names.pop(guid, "")
         if item is None:
             return
+        await self._release(guid)
         try:
             dest = await asyncio.to_thread(self._hand_over, guid, name)
         except (OSError, ValueError) as exc:
@@ -1366,16 +1381,17 @@ class EmbeddedBrowser:
             log.warning("browser: download %s could not be handed over: %s", name, exc)
         else:
             item["state"], item["note"] = "done", ""
-            log.info("browser: download %s finished (%d bytes), waiting in %s for your review", name, item["received"], dest.parent)
+            log.info("browser: download %s finished (%d bytes), in %s, to be checked and added to the library", name, item["received"], dest.parent)
             self._item_done()
         item["ended"] = time.time()
         self._broadcast(self._status())
 
-    def _item_done(self) -> None:
-        """A file of the opened feed item arrived: the item is done."""
-        if not self._item:
+    def _item_done(self, item: tuple[str, str] | None = None) -> None:
+        """A file of the feed item (default: the opened one) arrived: the item is done."""
+        item = item or self._item
+        if not item:
             return
-        name, item_id = self._item
+        name, item_id = item
         source = next((s for s in self.controller.sources if getattr(s, "name", "") == name and hasattr(s, "mark_handled")), None)
         if source:
             source.mark_handled(item_id)
@@ -1565,6 +1581,12 @@ class EmbeddedBrowser:
             await self.close_tab()
         elif kind == "cancel":
             await self.cancel_download(str(message.get("id", "")))
+        elif kind == "resume":
+            self.resume_download(str(message.get("id", "")))
+        elif kind == "unpack":
+            self.unpack_download(str(message.get("id", "")))
+        elif kind == "delete":
+            await self.delete_download(str(message.get("id", "")))
         elif kind == "mouse":
             action = {"move": "mouseMoved", "down": "mousePressed", "up": "mouseReleased"}.get(message.get("k"))
             if not action:
@@ -1627,28 +1649,21 @@ class EmbeddedBrowser:
         elif kind == "reload":
             await self._cmd("Page.reload")
 
-    async def cancel_download(self, guid: str) -> bool:
-        """Stop a running download (Chromium removes the unfinished file)."""
-        item = self.downloads.get(guid)
-        if not item or item["state"] != "running" or not self._alive():
-            return False
-        await self._cmd("Browser.cancelDownload", {"guid": guid}, page=False)
-        return True
-
     def recent_downloads(self) -> list[dict[str, Any]]:
-        """Running downloads and those that ended in the last ten minutes (for the Media page)."""
+        """Running and kept downloads and those that ended in the last ten minutes (for the Media page)."""
         now = time.time()
         rows = []
-        for d in self.downloads.values():
-            if d["state"] != "running" and now - d.get("ended", now) >= 600:
+        for d in self.rows():
+            if "ended" in d and now - d["ended"] >= 600:
                 continue
             row = dict(d)
             if d["state"] == "running":
-                row["stalled"] = now - d["t"] > 15
+                live = self._live.get(d["id"])
+                row["stalled"] = now - (live["moved"] if live else d["t"]) > 15
                 if d["speed"] > 0 and d["total"] > d["received"] and not row["stalled"]:
                     row["eta"] = int((d["total"] - d["received"]) / d["speed"])
             rows.append(row)
-        return rows[-8:]
+        return rows
 
     # ---- the viewer WebSocket
     async def serve(self, request: web.Request) -> web.StreamResponse:
@@ -1934,13 +1949,18 @@ function renderDownloads(list){
   list.forEach(function(d){
     var row = document.createElement('div');
     var pct = d.total ? ' ' + Math.round(100 * d.received / d.total) + '%' : '';
-    row.textContent = (d.tab ? 'Tab ' + d.tab + ': ' : '') + d.name + ' - ' + (d.state === 'running' ? 'downloading' + pct : d.state === 'done' ? 'saved: waiting for your review' : d.state) + (d.note ? ' (' + d.note + ')' : '');
+    row.textContent = (d.tab ? 'Tab ' + d.tab + ': ' : '') + d.name + ' - ' + (d.state === 'running' ? 'downloading' + pct : d.state === 'done' ? 'saved' : d.state + (d.state === 'paused' ? pct : '')) + (d.note ? ' (' + d.note + ')' : '');
     row.className = d.note || d.state === 'blocked' ? 'warn' : (d.state === 'done' ? 'ok' : '');
-    if (d.state === 'running'){
-      var stopIt = document.createElement('button');
-      stopIt.textContent = 'Cancel';
-      stopIt.onclick = function(){ send({t: 'cancel', id: d.id}); };
-      row.appendChild(stopIt);
+    function act(label, kind, ask){
+      var b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = function(){ if (!ask || confirm(ask)) send({t: kind, id: d.id}); };
+      row.appendChild(b);
+    }
+    if (d.state === 'running') act('Stop', 'cancel');
+    if (d.state === 'paused'){
+      act('Resume', 'resume'); act('Unpack what is there', 'unpack');
+      act('Delete', 'delete', 'Delete the saved part of ' + d.name + '?');
     }
     dl.appendChild(row);
   });
@@ -2066,23 +2086,34 @@ def register_browser_pages(app: web.Application, controller: Any) -> EmbeddedBro
     async def downloads(request: web.Request) -> web.Response:
         return web.json_response({"running": browser._alive(), "downloads": browser.recent_downloads()})
 
-    async def cancel(request: web.Request) -> web.Response:
-        try:
-            guid = str((await request.json())["id"])
-        except (ValueError, KeyError, TypeError):
-            return web.json_response({"error": "id is required"}, status=400)
-        try:
-            stopped = await browser.cancel_download(guid)
-        except (BrowserError, asyncio.TimeoutError) as exc:
-            return web.json_response({"error": str(exc) or type(exc).__name__}, status=502)
-        return web.json_response({"ok": stopped})
+    def action(run: Any) -> Any:
+        async def handler(request: web.Request) -> web.Response:
+            try:
+                guid = str((await request.json())["id"])
+            except (ValueError, KeyError, TypeError):
+                return web.json_response({"error": "id is required"}, status=400)
+            try:
+                done = run(guid)
+                if asyncio.iscoroutine(done):
+                    done = await done
+            except (BrowserError, asyncio.TimeoutError) as exc:
+                return web.json_response({"error": str(exc) or type(exc).__name__}, status=502)
+            return web.json_response({"ok": done})
+        return handler
 
-    async def cleanup(_: web.Application) -> None:
-        await browser.stop()
+    async def lifetime(_: web.Application) -> Any:
+        await browser.load_pieces()
+        keeper = asyncio.ensure_future(browser.run_housekeeping())
+        yield
+        keeper.cancel()
+        await browser.close()
 
     app.router.add_get("/viewer", page)
     app.router.add_get("/viewer/ws", socket)
     app.router.add_get("/api/browser/downloads", downloads)
-    app.router.add_post("/api/browser/downloads/cancel", cancel)
-    app.on_cleanup.append(cleanup)
+    app.router.add_post("/api/browser/downloads/cancel", action(browser.cancel_download))
+    app.router.add_post("/api/browser/downloads/resume", action(browser.resume_download))
+    app.router.add_post("/api/browser/downloads/unpack", action(browser.unpack_download))
+    app.router.add_post("/api/browser/downloads/delete", action(browser.delete_download))
+    app.cleanup_ctx.append(lifetime)
     return browser

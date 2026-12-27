@@ -15,7 +15,14 @@ import mutagen
 
 from car_media_hub.config import AUDIO_EXTS
 from car_media_hub.hashing import sha256_file
-from car_media_hub.names import SYNC_AUDIO_EXTS, dedupe_name, is_hidden_entry, name_key, safe_component
+from car_media_hub.names import (
+    MACOSX_DIR,
+    SYNC_AUDIO_EXTS,
+    dedupe_name,
+    is_hidden_entry,
+    name_key,
+    safe_component,
+)
 
 if TYPE_CHECKING:
     from car_media_hub.config import Config
@@ -194,7 +201,7 @@ def _remove_empty_dirs(root: Path) -> None:
 
 
 def _remove_hidden(root: Path) -> list[str]:
-    """Delete hidden entries (leading ".") and ``__MACOSX`` folders; returns their relpaths."""
+    """Delete hidden entries (see ``is_hidden_entry``) and ``__MACOSX`` folders; returns their relpaths."""
     removed: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
@@ -209,7 +216,7 @@ def _remove_hidden(root: Path) -> list[str]:
             else:
                 shutil.rmtree(path, ignore_errors=True)
         for name in filenames:
-            if name.startswith("."):  # (a file named __MACOSX is an ordinary file)
+            if name != MACOSX_DIR and is_hidden_entry(name):  # (a file named __MACOSX is an ordinary file)
                 path = base / name
                 path.unlink()
                 removed.append(_rel(root, path))
