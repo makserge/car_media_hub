@@ -2,7 +2,7 @@ name: Car Media and Trips
 version: "0.0.19"
 slug: car_media_hub
 description: Watches an inbox and RSS feeds for new music, cleans it, adds what passes the checks to the library, serves the library to the car app and collects its trips and energy use.
-url: https://github.com/example/ha-car-media-hub
+url: https://github.com/makserge/car_media_hub
 arch:
   - aarch64
   - amd64

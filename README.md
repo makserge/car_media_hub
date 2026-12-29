@@ -30,4 +30,13 @@ served to the CarNavigationHelper car app (and from it to cyp) over the local ne
 - Offline map regions for the car app: the add-on hosts `map.pmtiles`, `routing.tar` and `places.sqlite` per region under `/share/car_media_hub/regions` (stored compressed, described by `files.json`; the same folders can be copied to a USB stick for the car app), lists them at `/api/regions/catalogue` (SHA-256 computed in the background) and serves them with resumable range requests; the **Maps and data** page creates, uploads, imports (https URL) and edits regions and has **Install on car app** / **Remove from car app** buttons (the app picks the wish up from the catalogue and reports its progress back). Each region is one summary row that opens to its controls. Prepare packs on a PC and copy them to the share (see *Offline map regions* in the Documentation)
 - Source plugins for further websites
 
+## Installation
+
+In Home Assistant open the add-on store, menu (three dots) -> **Repositories**, add `https://github.com/makserge/car_media_hub`, then install
+**Car Media and Trips**. New versions are then offered as updates. The image is built on your Home Assistant, which needs
+internet access for it; the first build takes a while.
+
+A copy installed as a local add-on (from the `addons` folder) is a different add-on to Home Assistant: its options and
+its database are not taken over. Do not run both at the same time.
+
 See the **Documentation** tab for options and automation examples.

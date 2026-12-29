@@ -1,7 +1,7 @@
 # How to install and update the add-on on a Home Assistant
 
-This add-on ("Car Media and Trips", slug `car_media_hub`) is a **local add-on**: it is installed from a folder, not from
-a store. Its code is copied into the image when the image is built (`COPY app/ /app/`), so a changed file only takes
+The add-on can be installed from its repository, `https://github.com/makserge/car_media_hub` (see `README.md`). This guide is about the other
+way, a **local add-on** ("Car Media and Trips", slug `car_media_hub`) installed from a folder. Its code is copied into the image when the image is built (`COPY app/ /app/`), so a changed file only takes
 effect after the add-on is **rebuilt** (a restart is not enough).
 
 Two kinds of Home Assistant matter here:

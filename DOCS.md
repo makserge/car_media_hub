@@ -3,7 +3,7 @@
 ## Installation
 
 1. In Home Assistant open **Settings -> Add-ons -> Add-on Store**.
-2. Open the menu (three dots) -> **Repositories** and add the URL of the repository that hosts this add-on (the `url` in `repository.yaml`, for example `https://github.com/example/ha-car-media-hub`).
+2. Open the menu (three dots) -> **Repositories** and add `https://github.com/makserge/car_media_hub`.
 3. Install **Car Media and Trips**, review the options, and start it. A **Car Media and Trips** entry appears in the sidebar (Ingress).
 
 ## How it works

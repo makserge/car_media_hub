@@ -2,6 +2,7 @@
 
 ## 0.0.19
 
+- **Install from GitHub.** The repository can be added to the add-on store: see the README. A local add-on is not converted.
 - **Organic Maps files for the car app.** A region can now also carry Organic Maps `.mwm` files: choose them on the Maps
   and data page, then **Download version** (or upload them on a host without internet). Regions, their files and older car
   apps are unchanged; a car app with Organic Maps gets the files through the catalogue (`?om=<version>`).

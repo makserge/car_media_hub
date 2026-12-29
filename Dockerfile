@@ -1,4 +1,5 @@
-ARG BUILD_FROM
+# build.yaml passes the image to older Supervisors; this default is for builds without it
+ARG BUILD_FROM=ghcr.io/home-assistant/base-debian:trixie
 FROM $BUILD_FROM
 
 # Debian (trixie) base: Chromium comes from Debian's own repository, where the security team ships updates.
