@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.22
+
+- **A release that brings nothing new says so.** It is listed as *nothing new*, with the library folders that already hold its
+  tracks, instead of an empty release with "0 tracks, 0 B". The note of *Unpack what is there* no longer promises an addition.
+- **No Resume button any more** on an unfinished download. Start it again from its page; the saved part is used.
+- **Open the page** opens the feed's link of the item the download was started from. Downloads paused before this version
+  open the page they were started on, as before.
+
 ## 0.0.21
 
 - The **Stop** button of a running download stays at the right edge instead of moving with the length of the status text.

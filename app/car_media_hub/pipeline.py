@@ -14,6 +14,7 @@ import shutil
 import stat
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -1058,6 +1059,17 @@ class Controller:
 
         return check
 
+    def _folders_of(self, digests: list[str], limit: int = 3) -> list[str]:
+        """The library folders that hold these known tracks, the one with the most of them first."""
+        found: Counter[str] = Counter()
+        for release_id, relpath in self.db.track_places(digests):
+            release = self.db.get(release_id)
+            if release is None:  # found by index_library(): the path is the library's
+                found[relpath.split("/")[0]] += 1
+            else:
+                found[Path(release.library_path).name if release.library_path else release.name] += 1
+        return [name for name, _count in found.most_common(limit)]
+
     def _added_message(self, release: Release, count: int, dest: Path) -> str:
         report = release.report
         lines = [
@@ -1286,6 +1298,10 @@ class Controller:
 
                 if not report_obj.kept_tracks:
                     await asyncio.to_thread(_rmtree, staging)
+                    known = len(report_obj.known_digests)
+                    folders = self._folders_of(report_obj.known_digests)
+                    if folders:
+                        report.update(known_tracks=known, already_in=folders)
                     self.db.update(release_id, status="empty", report=report,
                                    staging_path=None, decided_at=self.clock())
                     logger.info("Release %s (%s) has no new audio", release_id, cand.name)
@@ -1295,7 +1311,9 @@ class Controller:
                             self.ha.persistent_create(
                                 self._notification_id(release_id),
                                 "Car Media and Trips: nothing new",
-                                f"nothing new in {md_escape(name)}",
+                                f"nothing new in {md_escape(name)}"
+                                + (f": {known} track(s) are in the library already, in "
+                                   f"{md_escape(', '.join(folders))}" if folders else ""),
                             ),
                         )
                     self._space_is_back()

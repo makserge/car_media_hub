@@ -58,6 +58,7 @@ class CleanReport:
     removed_hidden: list[str] = field(default_factory=list)  # hidden entries and __MACOSX folders
     renamed: list[list[str]] = field(default_factory=list)  # [old relpath, new relpath] pairs
     unsyncable: list[str] = field(default_factory=list)  # kept audio the sync API does not serve
+    known_digests: list[str] = field(default_factory=list)  # removed because the track was known before
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-serialisable representation (tuples become two-item lists).
@@ -344,7 +345,10 @@ def clean_release(root: Path, cfg: Config, is_known_track: Callable[[str], bool]
             continue
         rel = _rel(root, path)
         digest = sha256_file(path)
-        if digest in seen or (cfg.dedupe_tracks and is_known_track(digest)):
+        known = digest not in seen and cfg.dedupe_tracks and is_known_track(digest)
+        if known:
+            report.known_digests.append(digest)
+        if digest in seen or known:
             path.unlink()
             report.removed_duplicate_tracks.append(rel)
             continue

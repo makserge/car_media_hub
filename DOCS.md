@@ -224,10 +224,9 @@ not click through them by itself; it gives you a browser of its own for that. It
    that supports it: the add-on asks for a little of what it already has and compares it, and when the server cannot
    continue or serves another file, the download is left as it is and its line says why. **Stop** keeps what was
    downloaded, also over a restart of the add-on (it is then listed as *paused*):
-   - **Resume** continues it. When the link is no longer valid, start the download again on its site: a download of the
-     same size with the same content continues the paused one instead of starting at zero. After a restart of the
-     add-on a site may ask you to log in again first.
-   - **Open the page** opens the page the download was started on in the embedded browser again, to start it there. For a
+   - **Open the page** opens, in the embedded browser, the feed's link of the item the download belongs to (else the page
+     it was started on): start the download there again. A download of the same size with the same content continues the
+     paused one instead of starting at zero. After a restart of the add-on a site may ask you to log in again first. For a
      download of an add-on version before 0.0.19 the page may not be known: **Open the site** then opens the start page of the
      site (or of the server the file came from). The address is kept with the piece in `/data/browser-partial` and never shown.
      The saved part can only be used when the server lets the add-on ask for the new link a second time; with a link that

@@ -246,6 +246,12 @@ class Database:
                 [(h, release_id, replace_surrogates(rel)) for h, rel in tracks],
             )
 
+    def track_places(self, hashes: Iterable[str]) -> list[tuple[str, str]]:
+        """``(release_id, relpath)`` of each of these tracks that is known."""
+        query = "SELECT release_id, relpath FROM tracks WHERE hash = ?"
+        rows = (self._conn.execute(query, (h,)).fetchone() for h in hashes)
+        return [(row[0], row[1]) for row in rows if row]
+
     def delete_tracks_under(self, release_id: str, relpath: str) -> int:
         """Forget the tracks of ``release_id`` whose relpath is ``relpath`` or lies below it.
 

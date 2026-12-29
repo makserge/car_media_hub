@@ -45,8 +45,12 @@ def _origin(url: str) -> str:
 
 
 def page_again(piece: dict[str, Any]) -> tuple[str, str]:
-    """(address to open to start this download again, what it is). "page": the page the download was started on. "site":
-    only the start page of its site is known (pieces of older versions). ("", "") when there is no web address."""
+    """(address to open to start this download again, what it is). "page": the feed's link of the item the download
+    belongs to, else the page it was started on. "site": only the start page of its site is known (pieces of older
+    versions). ("", "") when there is no web address."""
+    feed = str(piece.get("feed") or "")
+    if _origin(feed):
+        return feed, "page"
     if _origin(piece["page"]):
         return piece["page"], "page"
     referer = piece["referer"]
@@ -95,7 +99,8 @@ class ResumeMixin:
             a, b = urlsplit(page), urlsplit(url)
             referer = page.split("#")[0] if (a.scheme, a.netloc) == (b.scheme, b.netloc) else f"{a.scheme}://{a.netloc}/"
         self._pieces[guid] = {"id": guid, "name": name, "url": url, "referer": referer, "page": source, "total": 0,
-                              "item": list(self._item) if self._item else None}
+                              "item": list(self._item) if self._item else None,
+                              "feed": self._item_url if self._item else ""}
         self._live[guid] = {"moved": time.time(), "received": 0, "ended": asyncio.Event(), "tries": 0}
 
     def _moved(self, guid: str, received: int, total: int) -> None:
@@ -290,7 +295,8 @@ class ResumeMixin:
             return
         row = self.downloads[old]
         before = dict(piece)
-        piece.update(url=fresh["url"], referer=fresh["referer"], page=fresh["page"])
+        piece.update(url=fresh["url"], referer=fresh["referer"], page=fresh["page"],
+                     feed=fresh.get("feed") or piece.get("feed", ""))
         rest: Rest | None = None
         taken = False
         row["state"] = "checking"
@@ -372,7 +378,7 @@ class ResumeMixin:
                         rest = None
                 idle = 0 if self._store.size(guid) > before else idle + 1
                 if idle >= len(BACKOFF):
-                    self._pause(guid, f"no connection ({problem}); press Resume to try again")
+                    self._pause(guid, f"no connection ({problem}); open the page and start it again")
                     return
                 wait = BACKOFF[max(0, idle - 1)]
                 row["note"], row["speed"] = f"connection lost ({problem}); next try in {wait} s", 0.0
@@ -483,6 +489,7 @@ class ResumeMixin:
             raise BrowserError("The page of this download is not known any more (the download ended or was deleted).")
         self._intended = ""  # not a feed link: no advertising guard
         self._item = tuple(piece["item"]) if piece.get("item") else None
+        self._item_url = str(piece.get("feed") or "") if self._item else ""
         log.info("browser: opening the page of the download %s again: %s", piece["name"], plain_url(url))
         return url
 
@@ -512,8 +519,8 @@ class ResumeMixin:
         note = "unpacking failed"
         try:
             count = await asyncio.to_thread(self._salvage, guid, row["name"])
-            note = (f"{count} complete file{'s' if count != 1 else ''} unpacked; they are checked and added to the library as "
-                    "an incomplete release. The piece is still here: Resume or Delete")
+            note = (f"{count} complete file{'s' if count != 1 else ''} unpacked; they are checked now, and those you do not have "
+                    "yet are added as an incomplete release. The piece is still here")
         except (ArchiveError, OSError) as exc:
             note = f"not unpacked: {exc}"
         finally:
@@ -557,7 +564,7 @@ class ResumeMixin:
             total = record.get("total") if isinstance(record.get("total"), int) else 0
             item = record.get("item")
             self._pieces[guid] = {"id": guid, "name": record["name"], "url": record["url"], "referer": str(record.get("referer") or ""),
-                                  "page": str(record.get("page") or ""), "total": total, "item": item if isinstance(item, list) and len(item) == 2 else None}
+                                  "page": str(record.get("page") or ""), "feed": str(record.get("feed") or ""), "total": total, "item": item if isinstance(item, list) and len(item) == 2 else None}
             size = self._store.size(guid)
             self.downloads[guid] = {"id": guid, "name": record["name"], "state": "paused", "received": size, "total": total,
                                     "speed": 0.0, "t": time.time(), "r": size, "note": "from before the restart", "tab": 0}

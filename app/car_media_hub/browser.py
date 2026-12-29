@@ -322,6 +322,7 @@ class EmbeddedBrowser(ResumeMixin):
         self._capturing = 0  # screenshots being taken: each makes Chromium send screencast frames of its own
         self._seen_frames: dict[tuple[int, int] | None, bytes] = {}  # the last moving frame of each size
         self._item: tuple[str, str] | None = None  # (rss source name, item id) the downloads belong to
+        self._item_url = ""  # the feed's own link of that item: where its download was started from
         self._idle_since = time.time()
         self._resume_after_stop = False  # the session limit ended the browser, not the viewer: downloads go on by themselves
         self.url = ""
@@ -1573,12 +1574,14 @@ class EmbeddedBrowser(ResumeMixin):
             url = page
         else:
             self._item = (source, item_id) if source and item_id else None
+            self._item_url = url if self._item else ""
         if not url:
             return False
         await self.switch_tab(0)  # a feed item opens in the first tab
         self._begin_loading()
         try:
-            target = page or await self.resolve_item_url(url)
+            # the feed's link is followed like the first time; a page a download was on is opened as it is
+            target = page if page and page != self._item_url else await self.resolve_item_url(url)
             await self.navigate(target, gesture=False)  # the page of a feed item is not a click on a download
         except BaseException:
             self._intended = ""
@@ -1605,7 +1608,8 @@ class EmbeddedBrowser(ResumeMixin):
         elif kind == "unpack":
             self.unpack_download(str(message.get("id", "")))
         elif kind == "again":
-            await self.navigate(self._again(str(message.get("id", ""))), gesture=False)
+            page = self._again(str(message.get("id", "")))
+            await self.navigate(await self.resolve_item_url(page) if page == self._item_url else page, gesture=False)
         elif kind == "delete":
             await self.delete_download(str(message.get("id", "")))
         elif kind == "mouse":
@@ -1981,7 +1985,7 @@ function renderDownloads(list){
     }
     if (d.state === 'running') act('Stop', 'cancel');
     if (d.state === 'paused'){
-      act('Resume', 'resume'); if (d.again) act('Open the ' + d.again, 'again'); act('Unpack what is there', 'unpack');
+      if (d.again) act('Open the ' + d.again, 'again'); act('Unpack what is there', 'unpack');
       act('Delete', 'delete', 'Delete the saved part of ' + d.name + '?');
     }
     dl.appendChild(row);

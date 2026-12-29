@@ -99,3 +99,20 @@ async def test_a_wait_for_free_space_is_announced_once_although_its_figures_chan
     await ctl.add_waiting()
     [release] = ctl.db.list()
     assert release.status == "approved" and not release.error
+
+
+async def test_a_release_with_nothing_new_says_where_the_tracks_are(tmp_path):
+    from car_media_hub.web import _render_row
+
+    cfg, _ha, ctl = make(tmp_path)
+    drop_album(cfg.inbox_dir)
+    await scan(ctl)
+    again = cfg.inbox_dir / "Album (incomplete)"
+    again.mkdir()
+    (again / "07 Other name.mp3").write_bytes((cfg.library_dir / "Album" / "01 Song.mp3").read_bytes())
+    await scan(ctl)
+    [empty] = ctl.db.list(statuses=["empty"])
+    assert empty.report["already_in"] == ["Album"] and empty.report["known_tracks"] == 1
+    row = _render_row(empty)
+    assert "1 tracks are in the library already: Album" in row and "nothing new" in row
+    assert "0 tracks" not in row and "duplicate tracks" not in row

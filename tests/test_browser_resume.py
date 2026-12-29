@@ -555,3 +555,12 @@ async def test_the_routes(tmp_path):
             assert (await (await client.post(f"/api/browser/downloads/{path}", json={"id": "none"})).json()) == {"ok": False}
         assert (await (await client.post("/api/browser/downloads/delete", json={"id": GUID})).json()) == {"ok": True}
         assert (await (await client.get("/api/browser/downloads")).json())["downloads"] == []
+
+
+def test_open_the_page_prefers_the_feeds_link_of_the_item():
+    from car_media_hub.browser_resume import page_again
+
+    piece = {"page": "https://host.example/download", "referer": "", "url": "https://files.example/a.zip",
+             "feed": "https://feed.example/item/7"}
+    assert page_again(piece) == ("https://feed.example/item/7", "page")
+    assert page_again({**piece, "feed": ""}) == ("https://host.example/download", "page")

@@ -118,9 +118,17 @@ def _render_row(rel: Any) -> str:
     kept = _as_list(report.get("kept_tracks"))
     waiting = rel.status == "pending"  # passed the checks, not yet in the library
     bits = [f"{len(kept)} tracks", e(human_size(report.get("total_bytes", 0)))]
+    # a release that brought nothing new: say where its tracks are instead of "0 tracks, 0 B"
+    already = ""
+    folders = _as_list(report.get("already_in"))
+    if rel.status == "empty" and folders:
+        already = (f'<div class="sub">{int(report.get("known_tracks") or 0)} tracks are in the library already: '
+                   f'{e(", ".join(str(f) for f in folders))}</div>')
+        bits = []
     if report.get("source"):
         bits.append("from " + e(str(report["source"])))
-    removals = [f"{len(items)} {label}" for key, label in _REMOVAL_LABELS if (items := _as_list(report.get(key)))]
+    removals = [f"{len(items)} {label}" for key, label in _REMOVAL_LABELS
+                if (items := _as_list(report.get(key))) and not (already and key == "removed_duplicate_tracks")]
     if removals:
         bits.append("removed: " + e(", ".join(removals)))
     if report.get("creator"):
@@ -149,14 +157,14 @@ def _render_row(rel: Any) -> str:
     error = ""
     if rel.error:
         error = f'<div class="{"warn" if waiting else "error"}">{"" if waiting else "Error: "}{e(rel.error)}</div>'
-    label = {"approved": "added", "pending": "waiting"}.get(rel.status, rel.status)
+    label = {"approved": "added", "pending": "waiting", "empty": "nothing new"}.get(rel.status, rel.status)
     discard = '<button class="danger small discard">Discard</button>' if waiting else ""
     # one line (name, state, date; a problem right below it); the rest opens with a click. A waiting release is open:
     # its Discard button is what the person looks for.
     return (
         f'<details class="rel" data-id="{e(rel.id, quote=True)}"{" open" if waiting else ""}>'
         f'<summary><span class="name">{e(rel.name)}</span><span class="status {e(rel.status, quote=True)}">{e(label)}</span>'
-        f'<span class="sub">{e(_fmt_time(rel.created_at)[5:])}</span>{error}</summary>'
+        f'<span class="sub">{e(_fmt_time(rel.created_at)[5:])}</span>{already}{error}</summary>'
         f'<div class="sub more">{" · ".join([e(_fmt_time(rel.created_at)), *bits])}</div>{"".join(more)}{discard}</details>'
     )
 
@@ -985,7 +993,6 @@ function loadDownloads(){
       } else if (it.state === 'paused'){
         row.appendChild(el('span', 'sub msg', 'paused at ' + fmtBytes(it.received) + (it.total
           ? ' / ' + fmtBytes(it.total) + ' (' + Math.round(100 * it.received / it.total) + '%)' : '')));
-        dlButton(row, it, 'Resume', 'resume', 'Continues where it stopped');
         if (it.again){
           var again = el('button', 'small', 'Open the ' + it.again);  /* "page", or "site" when only that is known */
           again.title = 'Opens ' + it.site + ' in the embedded browser: start the download there again, the saved part is then used';
