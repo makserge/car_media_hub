@@ -36,7 +36,19 @@ In Home Assistant open the add-on store, menu (three dots) -> **Repositories**, 
 **Car Media and Trips**. New versions are then offered as updates. The image is built on your Home Assistant, which needs
 internet access for it; the first build takes a while.
 
-A copy installed as a local add-on (from the `addons` folder) is a different add-on to Home Assistant: its options and
-its database are not taken over. Do not run both at the same time.
+### Moving from a local add-on
+
+A copy installed from the `addons` folder is a different add-on to Home Assistant, with data of its own. To move:
+
+1. Update the local copy to 0.0.20 or newer and start it.
+2. Install the add-on from GitHub, but **do not start it yet**. Copy the options: *Configuration* tab, menu (three dots) ->
+   **Edit in YAML**. The folders must be the same in both; also copy the port under *Network*.
+3. In the local copy open **Maps and data** -> *Move to another copy of this add-on* -> **Prepare the data**.
+4. Stop the local copy and switch off its *Start on boot*. Never run both at the same time.
+5. Start the copy from GitHub. The same place on its page says what was taken over.
+6. Remove the local copy only when everything is there: that deletes its data.
+
+Unfinished downloads need a new link when the site wants a login: the logins of the embedded browser are not copied.
+Source plugins and `sources.json` in the add-on's configuration folder have to be copied by hand.
 
 See the **Documentation** tab for options and automation examples.

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .build_info import build_info, footer_text
+from .handover import HandoverError
 from .om_maps import parse_version
 from .regions import FILE_NAMES, RegionError, RegionManager
 from .trips_web import _page
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 _MANAGER = web.AppKey("regions_web_manager", object)
 _CHARGERS = web.AppKey("regions_web_chargers", object)
 _UPDATES = web.AppKey("regions_web_map_updates", object)
+_HANDOVER = web.AppKey("regions_web_handover", object)
 HEADER = "car-media-hub"
 UPLOAD_CHUNK = 1 << 20
 
@@ -125,6 +127,8 @@ async def _list(request: web.Request) -> web.Response:
                 for f in region["files"]:
                     f["source"] = known.get(region["id"], {}).get(f["kind"])  # None: not imported from an address
         overview["om"] = await _manager(request).om.overview()
+        handover = request.app.get(_HANDOVER)
+        overview["handover"] = await asyncio.to_thread(handover.status) if handover is not None else None
         return _json({"ok": True, **overview, "build": build_info(),
                       "chargers": chargers.status() if chargers is not None else None})
     except RegionError as exc:
@@ -284,6 +288,19 @@ async def _om_upload(request: web.Request, manager: RegionManager) -> dict[str, 
     return {"size": size}
 
 
+def _handover(action: str) -> Callable[[web.Request], Awaitable[web.Response]]:
+    """``prepare``, ``discard`` or ``accept`` of :class:`car_media_hub.handover.Handover`."""
+    async def handler(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+        handover = request.app.get(_HANDOVER)
+        if handover is None:
+            raise RegionError("not available", 503)
+        try:
+            return {"handover": await asyncio.to_thread(getattr(handover, action))}
+        except HandoverError as exc:
+            raise RegionError(str(exc), 409) from exc
+    return _admin(handler)
+
+
 async def _page_handler(request: web.Request) -> web.Response:
     footer = f'<p class="sub" id="build" style="color:gray;font-size:.75rem">{html.escape(footer_text(build_info()))}</p>'
     body = _page("Maps and data", "./", "regions", _BODY + footer, head=f"<style>{_REGION_CSS}</style>", scripts=f"<script>{_JS}</script>")
@@ -292,7 +309,9 @@ async def _page_handler(request: web.Request) -> web.Response:
 
 
 def register_region_pages(app: web.Application, manager: RegionManager | None, chargers: Any = None,
-                          map_updates: Any = None) -> None:
+                          map_updates: Any = None, handover: Any = None) -> None:
+    if handover is not None:
+        app[_HANDOVER] = handover
     if manager is not None:
         app[_MANAGER] = manager
     if chargers is not None:
@@ -320,6 +339,8 @@ def register_region_pages(app: web.Application, manager: RegionManager | None, c
     r.add_post("/regions/api/{id}/import", _admin(_import))
     r.add_post("/regions/api/tasks/{tid}/cancel", _admin(_cancel))
     r.add_post("/regions/api/{id}/om", _admin(_om_assign))
+    for action in ("prepare", "discard", "accept"):
+        r.add_post(f"/regions/api/handover/{action}", _handover(action))
     r.add_post("/regions/api/om/cancel", _admin(_om_cancel))
     r.add_post("/regions/api/om/{version}/countries", _admin(_om_countries))
     r.add_post("/regions/api/om/{version}/download", _admin(_om_download))
@@ -417,6 +438,11 @@ _BODY = """
 <label>Source<input id="n-source" placeholder="Geofabrik oberpfalz-latest.osm.pbf"></label>
 <label>License / attribution<input id="n-license" placeholder="Data (c) OpenStreetMap contributors, ODbL"></label>
 </div><button id="create">Create region</button> <div id="create-msg"></div></div></details>
+<details class="rg" id="hobox" hidden><summary><span class="nm">Move to another copy of this add-on</span><span id="ho-new" class="pill warn" hidden>data waiting</span></summary>
+<div class="body"><p class="sub">For a change from the local add-on to the one installed from GitHub: Home Assistant keeps their data apart.
+Trips, the list of music already added and unfinished downloads are copied; the options and the logins of the browser are not. This copy keeps everything.</p>
+<div id="ho-line" class="meta"></div><div class="btns"><button id="ho-prepare">Prepare the data</button><button id="ho-accept" hidden>Replace the data of this copy</button><button id="ho-discard" hidden>Delete the prepared data</button></div>
+<div id="ho-msg"></div></div></details>
 <details class="rg"><summary><span class="nm">How it works</span></summary>
 <div class="body"><p class="sub">Offline map regions for the car app. Files are served on the sync API (port 8100, same token) at
 <code>/api/regions/catalogue</code>; the app downloads what you enable there. Prepare a pack on a PC
@@ -735,7 +761,7 @@ d.appendChild(el('span',{'class':'sub url',title:t.url},'from '+t.url));
 if(t.error)d.appendChild(el('div',{'class':'err'},t.error));
 return d;}
 function render(j){var devs=j.devices||[],seen=Object.create(null),total=0,cnt={all:j.regions.length,car:0,run:0,upd:0,att:0,off:0};
-loaded=true;om=j.om||null;omBlock();$('root').textContent=j.root;chargerLine(j.chargers);$('problem').textContent=j.problem||'';
+loaded=true;om=j.om||null;omBlock();$('root').textContent=j.root;chargerLine(j.chargers);handoverLine(j.handover);$('problem').textContent=j.problem||'';
 j.regions.forEach(function(r){var c=cards[r.id];seen[r.id]=1;if(!c)c=cards[r.id]=makeCard();updateCard(c,r,devs);total+=r.totalBytes||0;
 ['car','run','upd','att','off'].forEach(function(k){if(c._i[k])cnt[k]++;});});
 Object.keys(cards).forEach(function(id){if(seen[id])return;var c=cards[id];[c.tr,c.dt].forEach(function(n){if(n.parentNode)n.parentNode.removeChild(n);});delete cards[id];
@@ -771,11 +797,20 @@ $('ch-refresh').onclick=function(e){e.preventDefault();post('regions/api/charger
 $('checkupd').onclick=function(){var b=this;b.disabled=true;$('status').textContent='Checking for updates...';post('regions/api/updates/check').then(function(j){b.disabled=false;var bad=[];if(j&&j.failed)bad.push(j.failed+' map address'+(j.failed===1?'':'es')+' could not be checked');if(j&&j.chargerError)bad.push('charger register: '+j.chargerError);
 var found=j&&j.maps?': '+j.maps+' newer map file'+(j.maps===1?'':'s'):'';
 if(j&&j.ok&&bad.length){setMsg('top','Check failed: '+bad.join('; ')+found);load();}else done(j,'top','Checked for updates'+found);});};
+function handoverLine(h){$('hobox').hidden=!h;if(!h)return;var w=h.state==='waiting',p=h.state==='prepared';
+var what=w||p?h.trips+' trips, '+h.releases+' releases, '+h.downloads+' unfinished downloads ('+size(h.bytes)+')':'';
+$('ho-line').textContent=p?'Prepared: '+what+'. Now stop this add-on, switch off its start on boot, and start the other one. What happens here from now on is not copied.':
+w?'Waiting from another copy: '+what+'. '+(h.accepted?'It replaces the data of this copy at the next start: restart the add-on. '+h.message:h.message):h.message;
+$('ho-new').hidden=!w;$('ho-prepare').hidden=w;$('ho-prepare').textContent=p?'Prepare again':'Prepare the data';$('ho-discard').hidden=!(w||p);$('ho-accept').hidden=!w||h.accepted;}
+function hoButton(id,action,ask,text){$(id).onclick=function(){if(!confirm(ask))return;var b=this;b.disabled=true;post('regions/api/handover/'+action).then(function(j){b.disabled=false;if(j&&j.ok)handoverLine(j.handover);done(j,'ho',text);});};}
+hoButton('ho-prepare','prepare','Copy the data of this add-on to the share folder? It holds the positions of your trips; the other copy deletes it after taking it.','Prepared');
+hoButton('ho-accept','accept','Replace the trips and the music list of this copy by the waiting data at the next start?','Restart the add-on now');
+hoButton('ho-discard','discard','Delete the prepared data from the share folder?','Deleted');
 $('rescan').onclick=function(){var b=this;b.disabled=true;post('regions/api/rescan').then(function(j){b.disabled=false;done(j,'top','Rescan done');});};
 $('create').onclick=function(){post('regions/api/create',{id:$('n-id').value,name_en:$('n-en').value,name_de:$('n-de').value,bounds:$('n-bounds').value,
 version:$('n-version').value,routingGroup:$('n-group').value,source:$('n-source').value,license:$('n-license').value}).then(function(j){
 done(j,'create','Region created',function(){reveal=j.manifest&&j.manifest.id||null;['id','en','de','bounds','version','group','source','license'].forEach(function(k){$('n-'+k).value='';});});});};
-msgEls.top=$('topmsg');msgEls.create=$('create-msg');msgEls.om=$('om-msg');
+msgEls.top=$('topmsg');msgEls.create=$('create-msg');msgEls.om=$('om-msg');msgEls.ho=$('ho-msg');
 load();
 })();
 """

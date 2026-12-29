@@ -1,8 +1,14 @@
 # Changelog
 
+## 0.0.20
+
+- **Move from the local add-on to the one installed from GitHub.** *Maps and data -> Move to another copy of this add-on*
+  copies trips, the list of music already added and unfinished downloads to the share folder; the other copy takes them
+  at its start. The options and the logins of the embedded browser are not copied. See the README.
+
 ## 0.0.19
 
-- **Install from GitHub.** The repository can be added to the add-on store: see the README. A local add-on is not converted.
+- **Install from GitHub.** The repository can be added to the add-on store: see the README.
 - **Organic Maps files for the car app.** A region can now also carry Organic Maps `.mwm` files: choose them on the Maps
   and data page, then **Download version** (or upload them on a host without internet). Regions, their files and older car
   apps are unchanged; a car app with Organic Maps gets the files through the catalogue (`?om=<version>`).

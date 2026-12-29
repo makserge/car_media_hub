@@ -1188,7 +1188,8 @@ def _publish_trips(controller: Any) -> None:
         publisher.publish_soon()
 
 
-def create_app(controller: Any, regions: Any = None, chargers: Any = None, map_updates: Any = None) -> web.Application:
+def create_app(controller: Any, regions: Any = None, chargers: Any = None, map_updates: Any = None,
+               handover: Any = None) -> web.Application:
     """Build the aiohttp application serving the ingress UI (``regions``: the RegionManager of the Maps and data page)."""
     app = web.Application(middlewares=[ip_middleware, json_errors_middleware])
     app[_CONTROLLER] = controller
@@ -1206,6 +1207,6 @@ def create_app(controller: Any, regions: Any = None, chargers: Any = None, map_u
     register_trip_pages(app, lambda: controller.db, on_change=lambda: _publish_trips(controller))
     register_vehicle_pages(app, lambda: controller.db)
     register_feed_pages(app, controller)
-    register_region_pages(app, regions, chargers, map_updates)
+    register_region_pages(app, regions, chargers, map_updates, handover)
     register_browser_pages(app, controller)
     return app

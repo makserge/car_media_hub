@@ -18,6 +18,7 @@ from car_media_hub.browser import BROWSER_KEY
 from car_media_hub.config import Config, load_config, path_relation
 from car_media_hub.db import Database
 from car_media_hub.ha import HAClient
+from car_media_hub.handover import Handover
 from car_media_hub.vehicle_export import install_lovelace, republish_loop
 from car_media_hub.diskspace import min_free_bytes
 from car_media_hub.build_info import build_info
@@ -320,6 +321,8 @@ async def amain() -> None:
         if done is _PENDING:
             logger.warning("Creating the inbox and staging folders is taking too long; going on without it")
 
+    handover = Handover(cfg)
+    await asyncio.to_thread(handover.take)  # before the database is opened; never raises
     db = Database(cfg.data_dir / "car_media_hub.db")
     stop = asyncio.Event()
     _install_signal_handlers(stop)
@@ -364,7 +367,7 @@ async def amain() -> None:
                              find=lambda: find_addons(session, token))
             controller.on_library_changed.append(mpd.library_changed)
 
-            runner = web.AppRunner(create_app(controller, regions, chargers, map_updates), access_log=None)  # the UI polls api/status
+            runner = web.AppRunner(create_app(controller, regions, chargers, map_updates, handover), access_log=None)  # the UI polls api/status
             await runner.setup()
             await web.TCPSite(runner, WEB_HOST, WEB_PORT).start()
             logger.info("Car Media and Trips started (web UI on port %d)", WEB_PORT)
