@@ -214,6 +214,7 @@ input[type=search]{flex:1 1 110px}
 .entry button.toggle{background:none;color:var(--info);padding:4px 0;text-align:left;font-size:.95rem;font-weight:600;min-height:0;word-break:break-word}
 .entry progress{flex:1 1 100%;margin:0}
 .dl .name{flex-basis:100%}.dl .sub{white-space:normal} /* the name has its own line, the buttons are below it */
+.dl button.stop,#stop-btn{margin-left:auto} /* at the right edge: the text before it changes its length all the time */
 .children{margin:0 0 4px 6px;padding-left:8px;border-left:2px solid var(--line)}
 .feedlink,.feedlink:visited{color:var(--info);word-break:break-word;text-decoration:none}.feedlink:hover{text-decoration:underline}
 .feedlink.name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;padding:3px 0}
@@ -948,6 +949,7 @@ function fmtEta(sec){
 function dlButton(row, it, label, action, title, ask){
   var b = el('button', 'small', label);
   b.title = title;
+  if (action === 'cancel') b.classList.add('stop');
   b.addEventListener('click', function(){
     if (ask && !confirm(ask)) return;
     b.disabled = true;

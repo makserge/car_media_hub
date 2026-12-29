@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.21
+
+- The **Stop** button of a running download stays at the right edge instead of moving with the length of the status text.
+
 ## 0.0.20
 
 - **Move from the local add-on to the one installed from GitHub.** *Maps and data -> Move to another copy of this add-on*

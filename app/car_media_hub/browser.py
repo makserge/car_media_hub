@@ -1800,7 +1800,7 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 #msg[hidden],#dl:empty{display:none}
 #dl{max-height:20vh;overflow:auto;padding:4px 10px;font-size:13px;background:rgba(32,33,36,.92)}
 #dl::-webkit-scrollbar{width:8px}#dl::-webkit-scrollbar-button{display:none}#dl::-webkit-scrollbar-thumb{background:#666;border-radius:4px}
-#dl div{padding:2px 0;overflow-wrap:anywhere}.warn{color:#ffcc80}.ok{color:#a5d6a7}
+#dl div{display:flex;flex-wrap:wrap;align-items:center;padding:2px 0;overflow-wrap:anywhere}#dl button.stop{margin-left:auto}.warn{color:#ffcc80}.ok{color:#a5d6a7}
 </style>@@GUARD@@</head><body>
 <div id="bar">
 <a href="./" id="back">&#9664; Media</a>
@@ -1975,6 +1975,7 @@ function renderDownloads(list){
     function act(label, kind, ask){
       var b = document.createElement('button');
       b.textContent = label;
+      if (kind === 'cancel') b.className = 'stop';
       b.onclick = function(){ if (!ask || confirm(ask)) send({t: kind, id: d.id}); };
       row.appendChild(b);
     }
