@@ -236,6 +236,88 @@ async def test_a_fresh_link_of_the_same_file_continues_the_paused_piece(tmp_path
     assert (cfg.browser_ready_dir / "Album.zip").read_bytes() == DATA
 
 
+def shows(browser, url):
+    browser._on_event("Page.frameNavigated", {"frame": {"id": "", "url": url}}, None)
+
+
+async def test_the_page_is_kept_and_opened_again_and_its_new_link_continues_the_piece(tmp_path, server, caplog):
+    caplog.set_level("INFO")
+    browser, cfg = make(tmp_path)
+    browser._item = ("rss", "7")
+    page = "https://music.example.com/album?sid=SECRET1"
+    shows(browser, page)
+    shows(browser, "about:blank")  # not a page of the web
+    server.status = 403
+    await begin(browser, cfg, server.url + "/file?token=SECRET2")
+    await browser.cancel_download(GUID)
+    browser.resume_download(GUID)
+    await until(lambda: "no longer valid" in browser.downloads[GUID]["note"])
+    await asyncio.sleep(0.05)
+
+    again, _ = make(tmp_path)  # the add-on was restarted
+    await again.load_pieces()
+    row = again.downloads[GUID]
+    assert (row["again"], row["site"]) == ("page", "music.example.com")
+    assert "SECRET" not in json.dumps([again.recent_downloads(), again._status()])
+    opened = []
+    plain = again._cmd
+
+    async def cmd(method, params=None, page=True):
+        if method == "Page.navigate":
+            opened.append(params["url"])
+        return await plain(method, params, page)
+
+    again._cmd = cmd
+    assert await again.open_item("", "", "", "5", GUID) and opened == [page] and again._item == ("rss", "7")
+    assert not await again.open_item("", "", "", "5", GUID) and len(opened) == 1  # the same viewer reconnects
+    await again.handle({"t": "again", "id": GUID})
+    assert opened == [page, page]
+    with pytest.raises(br.BrowserError):
+        await again.handle({"t": "again", "id": NEW})
+    server.status = 0
+    await begin(again, cfg, server.url + "/file?token=SECRET3", have=1000, guid=NEW)
+    await until(lambda: state(again) == "done")
+    assert server.requests[-1][1]["Range"].startswith("bytes=2") and NEW not in again.downloads
+    assert (cfg.browser_ready_dir / "Album.zip").read_bytes() == DATA
+    assert "SECRET" not in "".join(r.getMessage() for r in caplog.records if r.name.startswith("car_media_hub"))
+
+
+@pytest.mark.parametrize("record, expected", [
+    ({"page": "https://a.example/x?s=1", "referer": "https://a.example/"}, ("https://a.example/x?s=1", "page")),
+    ({"referer": "https://a.example/x?s=1"}, ("https://a.example/x?s=1", "page")),
+    ({"referer": "https://a.example/"}, ("https://a.example/", "site")),
+    ({"referer": "https://dl.example:8443/f?token=1"}, ("https://dl.example:8443/", "site")),  # the file itself, no page
+    ({"page": "javascript:alert(1)"}, ("https://dl.example:8443/", "site")),
+    ({"url": "blob:https://a.example/1"}, ("", "")),
+    ({"url": "https://[bad/"}, ("", "")),
+])
+def test_which_page_is_opened_again(record, expected):
+    assert rs.page_again({"page": "", "referer": "", "url": "https://dl.example:8443/f?token=1", **record}) == expected
+
+
+async def test_a_download_of_a_new_tab_belongs_to_the_page_that_opened_it(tmp_path, server):
+    browser, cfg = make(tmp_path)
+    browser._tabs, browser._tab_index = [{**{n: getattr(browser, n) for n in br.TAB_FIELDS}, "_main_frame": "one"}, None], 1
+    browser._tabs[0]["_page"] = "https://one.example/"
+    browser._page, browser._main_frame, browser.url = "https://two.example/", "two", server.url + "/file"
+    for guid, frame in ((GUID, "one"), (NEW, "two")):
+        browser._user_action()
+        browser._on_event("Browser.downloadWillBegin", {"guid": guid, "frameId": frame, "suggestedFilename": "A.zip",
+                                                       "url": server.url + "/file"}, None)
+    assert [browser._pieces[g]["page"] for g in (GUID, NEW)] == ["https://one.example/", "https://two.example/"]
+
+
+async def test_of_two_pieces_of_one_size_the_one_with_the_same_name_goes_on(tmp_path, server):
+    browser, cfg = make(tmp_path)
+    for guid, name in (("33333333-1", "Other.zip"), (GUID, "Album.zip")):
+        await begin(browser, cfg, "http://127.0.0.1:1/expired", guid=guid, name=name)
+        browser._live[guid]["matched"] = True
+        await browser.cancel_download(guid)
+    await begin(browser, cfg, server.url + "/file?t=2", have=1000, guid=NEW)
+    await until(lambda: state(browser) == "done")
+    assert state(browser, "33333333-1") == "paused"
+
+
 async def test_another_file_of_the_same_size_is_left_alone(tmp_path, server):
     browser, cfg = make(tmp_path)
     await begin(browser, cfg, "http://127.0.0.1:1/expired")

@@ -117,6 +117,17 @@ def port_problem(port: int | None, extra_blocked: tuple[int, ...] = ()) -> str |
     return None
 
 
+def plain_url(url: str) -> str:
+    """``url`` for a log line or a message: without user, query and fragment, which may hold a token."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "an address that is not valid"
+    if not parts.netloc:
+        return parts.scheme + ":" if parts.scheme in ("data", "blob") else url.split("?")[0].split("#")[0]
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}{'?...' if parts.query else ''}"
+
+
 def check_navigation_url(url: str) -> str:
     """Return ``url`` when the browser may open it, else raise :class:`BlockedURL`.
 

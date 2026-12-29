@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.19
+
+- **Organic Maps files for the car app.** A region can now also carry Organic Maps `.mwm` files: choose them on the Maps
+  and data page, then **Download version** (or upload them on a host without internet). Regions, their files and older car
+  apps are unchanged; a car app with Organic Maps gets the files through the catalogue (`?om=<version>`).
+  Keep the version the car app uses: the CDN of Organic Maps drops old versions quickly.
+- A region with Organic Maps files no longer needs `map.pmtiles`. Keep it while cars with an older app are in use: they
+  ignore a region without it. Nothing is deleted.
+- **Open the page of an unfinished download again.** A paused download has the button **Open the page**: it opens the page the
+  download was started on in the embedded browser, for a link that is no longer valid. Downloads of older versions, of which
+  the page is not known, have **Open the site** (the start page of the site).
+- Long file names no longer make the Media page wider than a phone screen or squeeze the download list.
+- The log names addresses without their query, and downloads only by host: both may hold a token.
+
 ## 0.0.18
 
 - **MPD is updated after library changes.** After music was added or deleted the add-on sends MPD `update`. A running MPD add-on

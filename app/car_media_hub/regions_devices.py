@@ -109,6 +109,23 @@ def _stored_files(value: Any) -> dict[str, str]:
         return {}
 
 
+def _clean_om(value: Any) -> dict[str, Any] | None:
+    """The optional ``om`` of a report region, ``{"version": 261202, "files": {country id: 16 hex of the SHA-256}}``.
+    Anything unusable is left out (it never refuses a report)."""
+    if not isinstance(value, dict):
+        return None
+    version = value.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or not 100000 <= version <= 999999:
+        return None
+    raw = value.get("files")
+    files = {}
+    for country, prefix in (raw.items() if isinstance(raw, dict) else ()):
+        if (len(files) < 100 and isinstance(country, str) and 0 < len(country) <= 120 and country.isprintable()
+                and isinstance(prefix, str) and SHA_PREFIX_RE.fullmatch(prefix.lower())):
+            files[country] = prefix.lower()
+    return {"version": version, "files": files}
+
+
 def round_eta_minutes(seconds: float) -> int:
     """A remaining time rounded for people: whole minutes (at least 1) under 2 hours, else the nearest 5 minutes."""
     minutes = max(1, int(round(seconds / 60.0)))
@@ -171,6 +188,9 @@ def clean_report(data: Any, now: float, valid_region_id: Callable[[object], bool
             "updatedAt": _iso(now), "updatedTs": now,
             "files": _clean_files(item.get("files")),
         }
+        om = _clean_om(item.get("om"))
+        if om is not None:
+            regions[rid]["om"] = om
         regions[rid]["bestBytes"], regions[rid]["bestTotal"] = regions[rid]["bytesDone"], regions[rid]["bytesTotal"]
         regions[rid]["reportedRate"] = _clean_rate(item.get("bytesPerSecond"))
         regions[rid]["rate"], regions[rid]["rateTs"] = None, 0.0  # derived by the store from the previous report
@@ -222,6 +242,9 @@ def _reload(data: Any, valid_region_id: Callable[[object], bool]) -> dict[str, A
                 "reportedRate": _stored_rate(item.get("reportedRate")), "rate": _stored_rate(item.get("rate")),
                 "rateTs": _num(item.get("rateTs")), "files": _stored_files(item.get("files")),
             }
+            om = _clean_om(item.get("om"))
+            if om is not None:
+                regions[rid]["om"] = om
         except ReportError:
             continue
     try:
@@ -310,7 +333,8 @@ def apply_shared(by_order: list[dict[str, Any]], shared: dict[str, tuple[str, in
     groups: dict[str, list[dict[str, Any]]] = {}
     for r in by_order:
         info = shared.get(r["id"])
-        if info is not None and info[1] > 0:
+        # a total smaller than the routing file: a car app that fetches no routing files (it routes with Organic Maps)
+        if info is not None and info[1] > 0 and not 0 < r["totalBytes"] < info[1]:
             groups.setdefault(info[0], []).append(r)
     for group, members in groups.items():
         size = shared[members[0]["id"]][1]
@@ -555,6 +579,8 @@ class DeviceStore:
                     "doneBytes": done, "totalBytes": total, "ageSeconds": entry_age, "updatedAt": e["updatedAt"],
                     "cancelAcknowledged": rid in cancelled and (e["updatedTs"] or 0) >= cancelled[rid],
                 })
+                if e.get("om"):
+                    regions[-1]["om"] = e["om"]
             by_order = sorted(regions, key=lambda r: (order.get(r["id"], 1 << 30), r["id"]))
             apply_shared(by_order, shared)
             queue = [r for r in by_order if r["phase"] == "queued" or r["updatePending"]]

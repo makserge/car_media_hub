@@ -97,7 +97,7 @@ refused when it would leave less than 1 GiB free (the release waits; the panel s
 | `region_plain_on_demand` | true | An older car app asks for the plain `routing.tar` / `places.sqlite`: the add-on unpacks the stored file once into a temporary plain copy (`/share/car_media_hub/plain-cache/`) and serves it (`503 plain_preparing` + `Retry-After: 30` until it is ready). Off: such an app gets `503 plain_unavailable` ("update the app"). |
 | `region_plain_ttl_min` | 60 | A plain copy is deleted this many minutes after its last request (1-10080); also when the file is replaced or deleted and at every add-on start. |
 | `region_plain_cache_gb` | 12 | Upper limit of all plain copies together (1-10000 GB); the oldest go first, a file larger than the limit is not unpacked. |
-| `charger_refresh_days` | 7 | How often the add-on looks for a newer charger register and newer imported map files (1-365 days). It only looks: you download with **Download update** on the **Maps and data** page. 0 = no automatic check (the **Check for updates** button still works). See [Charger database](#charger-database). |
+| `charger_refresh_days` | 7 | How often the add-on looks for a newer charger register, newer imported map files and, when [Organic Maps files](#organic-maps-files) are used, a newer data version (1-365 days). It only looks: you download with **Download update** on the **Maps and data** page. 0 = no automatic check (the **Check for updates** button still works). See [Charger database](#charger-database). |
 | `vehicle_export_enabled` | true | Accept the vehicle values the car app sends to `POST /api/vehicle/samples` (needs `sync_enabled`), publish them as `sensor.car_media_hub_vehicle_*` and show them on the **Vehicle** page. See [Vehicle values](#vehicle-values). |
 | `vehicle_raw_days` | 90 | Raw vehicle samples are kept this many days (7-3650, but always at least 22 days, because the car app may still send rows it held back for up to 21 days); hourly minimum/mean/maximum are kept without limit. |
 | `vehicle_statistics_import` | false | Import the stored vehicle history hourly into Home Assistant's long-term statistics (`car_media_hub:vehicle_*`) with the original time stamps, for `statistics-graph` cards. Needs a Home Assistant version that lets add-ons call `recorder/import_statistics`; if it is refused the log says so and the add-on stops trying until its next start. |
@@ -227,6 +227,11 @@ not click through them by itself; it gives you a browser of its own for that. It
    - **Resume** continues it. When the link is no longer valid, start the download again on its site: a download of the
      same size with the same content continues the paused one instead of starting at zero. After a restart of the
      add-on a site may ask you to log in again first.
+   - **Open the page** opens the page the download was started on in the embedded browser again, to start it there. For a
+     download of an add-on version before 0.0.19 the page may not be known: **Open the site** then opens the start page of the
+     site (or of the server the file came from). The address is kept with the piece in `/data/browser-partial` and never shown.
+     The saved part can only be used when the server lets the add-on ask for the new link a second time; with a link that
+     works once, or a server that allows one connection, the new download starts at zero.
    - **Unpack what is there** adds the complete files of an unfinished zip, rar or tar archive to the library as
      `<name> (incomplete)`; the file at the cut is left out. A 7z archive has its table of contents at the end and cannot
      be unpacked in part. The piece stays until you delete it.
@@ -603,7 +608,7 @@ files then live in the add-on's data partition and are not visible over Samba). 
 `min_free_space_gb` (default 50) would stay free: on a small host lower that option or put the packs on the share by hand.
 
 `regionId` matches `[a-z0-9][a-z0-9_-]{1,40}`. Every file is optional, but a region is only listed in the catalogue when it
-has a map. `manifest.json` example:
+has a map: `map.pmtiles` for older car apps, or [Organic Maps files](#organic-maps-files) chosen for it. `manifest.json` example:
 
 ```json
 {"id": "oberpfalz", "name": {"de": "Oberpfalz", "en": "Upper Palatinate"}, "bounds": [11.6, 48.8, 13.0, 50.0],
@@ -617,7 +622,8 @@ has a map. `manifest.json` example:
   (English, else German), `names` `{de, en}`, `bounds`, `version`, `updatedAt`, `source`, `license`, `routingGroup`,
   `state`, `install`, `remove`, `installRevision`, `removeRevision` and `files`; each file has `kind` (`map`, `routing`, `places`), `name` (the file name the app stores:
   `<id>.pmtiles`, `<id>-tiles.tar`, `<id>-places.sqlite`; the routing file of a routing group is `<routingGroup>-<sha8>-tiles.tar`, see below), `url` (relative to the add-on base address, for example
-  `/api/regions/files/oberpfalz/map.pmtiles`), `bytes` (`sizeBytes` repeats it), `sha256`. Only regions with a map file are listed.
+  `/api/regions/files/oberpfalz/map.pmtiles`), `bytes` (`sizeBytes` repeats it), `sha256`. Only regions with a map file or with Organic Maps files are listed; a car app without Organic Maps ignores a region that has no
+  `map.pmtiles`.
   The SHA-256 of a plain file is computed once in a background thread (a stored file that was copied in is verified instead, see below); until then the region has
   `"state": "hashing"`, `"hashing": [{"kind": "map", "progress": 0.42}]` and an empty `files` list, so a client never offers a
   file whose hash is not known (a file whose modification time is younger than 30 seconds, or whose size changed between two scans, waits for the copy to finish first and is neither listed nor served). The answer
@@ -837,6 +843,56 @@ downloads. The page lets you:
 
 Like the other pages, it is reachable only through Home Assistant ingress, and every change needs the page's own request
 header (CSRF protection). Uploads and imports never leave a half-written file under its real name.
+
+### Organic Maps files
+
+For a car app that draws its map with Organic Maps the add-on also serves `.mwm` files. This is additive: regions keep
+their three files (a region is still listed only when it has a PMTiles map), and a car app that does not ask with `?om=` gets
+the same catalogue as before. An older add-on ignores everything below.
+
+```
+<region_storage_dir>/.om/<version>/countries.json   file list of that data version (from the Organic Maps CDN; "v" = yymmdd)
+<region_storage_dir>/.om/<version>/<Country>.mwm    shared by all regions, also World.mwm and WorldCoasts.mwm
+<region_storage_dir>/.om/<version>/index.json       size, SHA-256 and modification time of the complete files
+<region_storage_dir>/.om/requested.json, newest.json, queue.json
+<region_storage_dir>/<regionId>/om.json             {"countries": ["Germany_Free State of Bavaria_Upper Palatinate"]}
+```
+
+**On the page.** Open a region, **Organic Maps files**: add a file by its name, or all files of a group (the
+`affiliations` of `countries.json`, for example `Bayern`); World and WorldCoasts are always included. **Download** (in the
+region) or **Download version** (block **Organic Maps files** at the bottom, every region) fetches them from
+`https://cdn.organicmaps.app/maps/<version>/` through the same address checks as an import. The queue survives a restart, a
+lost connection resumes. Nothing is downloaded without a click. The default version is the one car apps ask for, before that
+261202. On a host without internet use **Upload file...**: first `countries.json` of the version, then the `.mwm` files; name,
+version and size must match it (a file copied by hand into `.om/<version>/` is taken over by **Download**, which then only
+hashes it).
+
+**Verification.** The size must be the one of `countries.json`; the SHA-256 is computed from the received bytes and is what
+the car app checks. The `h` hash of `countries.json` is not checked. The CDN keeps old versions only briefly: keep the
+version your car app uses (it is not downloadable later). Downloads keep `min_free_space_gb` free; `region_max_file_mb`
+does not apply (the size is fixed by `countries.json`).
+
+**Versions.** `?om=<engine data version>` gets that version, else the newest older one the add-on has complete for the region
+(and for World), never a newer one. Newer releases are only announced (latest GitHub release of Organic Maps, every
+`charger_refresh_days` days or with **Check for updates**). After a device report, stored versions older than every version a
+car is served or reports as installed are deleted; the newest stored one is always kept, and versions asked for or reported
+within 90 days count.
+
+**API** (same token as the rest of the sync API):
+
+- `GET /api/regions/catalogue?om=261202` adds, when the files are complete:
+  `"omWorld": {"version": 261202, "files": [{"id": "World", "url": "/api/regions/om/261202/World.mwm", "bytes": 1, "sha256": "..."},
+  {"id": "WorldCoasts", ...}]}` at the top and, in each `ready` region with chosen files,
+  `"om": {"version": 261202, "files": [{"id", "url", "bytes", "sha256"}]}`. `id` is the country id (file name without
+  `.mwm`), `url` is percent-encoded (`%20` for spaces). Without both World files neither key is present. Save a file as
+  `<version>/<id>.mwm`. `files[]` of a region never contains `.mwm`.
+- `GET|HEAD /api/regions/om/<version>/<name>.mwm` serves one file like the other region files (one byte range, `If-Range`,
+  strong `ETag` = SHA-256, `X-Max-Streams`, the shared stream budget); anything not in `countries.json` and complete is `404`.
+- A device report may add per region `"om": {"version": 261202, "files": {"<id>": "<first 16 hex of the SHA-256>"}}` (what is
+  installed; unusable values are ignored). `/api/regions/devices` returns it as `om` of the region.
+
+**Licence.** Map data (c) OpenStreetMap and Organic Maps (`DATA_LICENSE.txt` of Organic Maps): the car app has to show this
+attribution.
 
 ### Charger database
 

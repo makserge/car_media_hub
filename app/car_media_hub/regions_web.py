@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .build_info import build_info, footer_text
+from .om_maps import parse_version
 from .regions import FILE_NAMES, RegionError, RegionManager
 from .trips_web import _page
 
@@ -123,6 +124,7 @@ async def _list(request: web.Request) -> web.Response:
             for region in overview["regions"]:
                 for f in region["files"]:
                     f["source"] = known.get(region["id"], {}).get(f["kind"])  # None: not imported from an address
+        overview["om"] = await _manager(request).om.overview()
         return _json({"ok": True, **overview, "build": build_info(),
                       "chargers": chargers.status() if chargers is not None else None})
     except RegionError as exc:
@@ -189,6 +191,8 @@ async def _check_updates(request: web.Request, manager: RegionManager) -> dict[s
         state = await chargers.check()
         if not busy:
             charger_error = state.get("checkError")
+    if manager is not None and await asyncio.to_thread(manager.om.used):
+        await manager.om.check_newest()
     return {"maps": maps, "failed": checker.failed if checker is not None else 0, "chargerError": charger_error}
 
 
@@ -240,6 +244,46 @@ async def _remove(request: web.Request, manager: RegionManager) -> dict[str, Any
     return {"removeRequested": want["removeRequested"], "removeAt": want["removeAt"]}
 
 
+def _om_version(value: Any) -> int:
+    version = parse_version(value)
+    if version is None:
+        raise RegionError("the version must be six digits (yymmdd), for example 261202")
+    return version
+
+
+async def _om_countries(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    known = await manager.om.ensure_countries(_om_version(request.match_info["version"]))
+    return {"countries": [{"id": c, **v} for c, v in sorted(known.items())]}
+
+
+async def _om_assign(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    data = await _body(request)
+    version = _om_version(data["version"]) if data.get("version") else None
+    return {"countries": await manager.om.assign(request.match_info["id"], data.get("countries"), version)}
+
+
+async def _om_download(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    data = await _body(request)
+    region = str(data["region"]) if data.get("region") else None
+    return {"queued": await manager.om.download(_om_version(request.match_info["version"]), region)}
+
+
+async def _om_cancel(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    return {"cancelled": await manager.om.cancel()}
+
+
+async def _om_delete(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    await manager.om.delete_version(_om_version(request.match_info["version"]))
+    return {}
+
+
+async def _om_upload(request: web.Request, manager: RegionManager) -> dict[str, Any]:
+    size = await manager.om.save_upload(
+        _om_version(request.match_info["version"]), request.match_info["name"],
+        request.content.iter_chunked(UPLOAD_CHUNK), request.content_length)
+    return {"size": size}
+
+
 async def _page_handler(request: web.Request) -> web.Response:
     footer = f'<p class="sub" id="build" style="color:gray;font-size:.75rem">{html.escape(footer_text(build_info()))}</p>'
     body = _page("Maps and data", "./", "regions", _BODY + footer, head=f"<style>{_REGION_CSS}</style>", scripts=f"<script>{_JS}</script>")
@@ -275,6 +319,12 @@ def register_region_pages(app: web.Application, manager: RegionManager | None, c
     r.add_post("/regions/api/{id}/parts/{kind}/discard", _admin(_discard_part))
     r.add_post("/regions/api/{id}/import", _admin(_import))
     r.add_post("/regions/api/tasks/{tid}/cancel", _admin(_cancel))
+    r.add_post("/regions/api/{id}/om", _admin(_om_assign))
+    r.add_post("/regions/api/om/cancel", _admin(_om_cancel))
+    r.add_post("/regions/api/om/{version}/countries", _admin(_om_countries))
+    r.add_post("/regions/api/om/{version}/download", _admin(_om_download))
+    r.add_post("/regions/api/om/{version}/delete", _admin(_om_delete))
+    r.add_put("/regions/api/om/{version}/upload/{name}", _admin(_om_upload, json_body=False))
 
 
 _REGION_CSS = """
@@ -333,7 +383,7 @@ button.chip[aria-pressed=true]{background:var(--btn);color:#fff;border-color:tra
 .dev{font-size:.8rem}.dev td,.dev th{padding:3px 8px}
 .scroll{overflow-x:auto}
 .prog{width:120px;height:8px;vertical-align:middle}
-.err{color:var(--bad);font-size:.85rem;word-break:break-word}.okmsg{color:var(--ok);font-size:.85rem}
+.err{color:var(--bad);font-size:.85rem;word-break:break-word}.okmsg{color:var(--ok);font-size:.85rem;word-break:break-word}
 button.x{border:0;background:none;color:inherit;padding:0 8px;min-height:28px;font-size:1rem;line-height:1}
 #build{margin:8px 0 0}
 """
@@ -347,6 +397,13 @@ _BODY = """
 <div class="rlist" id="regions"><p class="empty" id="rempty">Loading...</p><table class="rt" id="rtable" hidden><thead><tr id="rhead"></tr></thead><tbody id="rbody"></tbody></table></div>
 <div class="rlist" id="chargers"><details class="rg"><summary><span class="nm">Charger database</span><span id="ch-sum" class="sub"></span><span id="ch-new" class="pill"></span><span id="ch-bad" class="pill bad" hidden>problem</span><button id="ch-refresh" title="Download the Bundesnetzagentur register now and rebuild the charger database for the car app">Download</button></summary>
 <div class="body"><div id="ch-line" class="meta"></div><div id="ch-err" class="err"></div></div></details></div>
+<div class="rlist"><details class="rg" id="ombox"><summary><span class="nm">Organic Maps files</span><span id="om-sum" class="sub"></span></summary>
+<div class="body"><p class="sub">Map files (.mwm) for the car app, shared by all regions. Choose the files of a region in its row, then download them here. Map data &copy; <a href="https://www.openstreetmap.org/copyright" rel="noreferrer" target="_blank">OpenStreetMap</a> and <a href="https://organicmaps.app" rel="noreferrer" target="_blank">Organic Maps</a>.</p>
+<div id="om-info" class="meta"></div>
+<div class="frow"><label>Version <input id="om-version" size="8" inputmode="numeric"></label><button id="om-download" title="World, WorldCoasts and the files chosen for the regions">Download version</button><button id="om-upload" title="For a host without internet: countries.json of the version first, then the .mwm files">Upload file...</button><button id="om-cancel" hidden>Cancel downloads</button></div>
+<div id="om-msg"></div><div id="om-jobs"></div><div id="om-versions"></div></div></details></div>
+<input type="file" id="om-file" accept=".mwm,.json" hidden>
+<datalist id="om-list"></datalist>
 <div class="rlist"><details class="rg" id="devbox"><summary><span class="nm">Car app devices</span><span id="devcount" class="sub"></span></summary>
 <div class="body" id="devices"></div></details>
 <details class="rg" id="newbox"><summary><span class="nm">New region</span></summary>
@@ -374,6 +431,7 @@ _JS = r"""
 var HDR={'X-Requested-With':'car-media-hub'},timer=null,openForms={},cards=Object.create(null),msgs={},msgEls={},uploads={},upEls={},hiddenTasks={},upTarget=null,loaded=false;
 /* The list: a table, one row per region, sorted by a click on a column head; the chips and the search box filter it,
    and a click on a row opens the controls of the region in a row below it. */
+var om=null,omList=null,omListVersion=null;
 var chipEls={},headEls={},counts=null,flt='all',reveal=null,order=[],sortKey='group',sortDir=1;
 var COLS=[['name','Region',''],['group','Group','wide'],['size','Size','n'],['files','Files','wide'],['car','Car',''],['','','']];
 try{var saved=JSON.parse(localStorage.getItem('cmh-map-sort')||'null');
@@ -437,7 +495,7 @@ if(!e)return r.wanted||r.removeRequested?who+wait:null;
 var ph=e.phase||e.state,part=e.totalBytes?T.of(e.doneBytes||0,e.totalBytes):'';
 if(ph==='cancelled')return who+(e.cancelAcknowledged?T.cancelled:T.cancelWait(ago(e.ageSeconds)));
 if(ph==='paused')return who+T.paused(ago(e.ageSeconds),part);
-if(e.state==='installed')return who+'installed'+(e.version?' '+e.version:'')+(e.outdated?', '+T.older:'')+(e.updatePending?', '+T.updDev(e.queuePosition):'');
+if(e.state==='installed')return who+'installed'+(e.version?' '+e.version:'')+(e.outdated?', '+T.older:'')+(e.om?', Organic Maps '+e.om.version:'')+(e.updatePending?', '+T.updDev(e.queuePosition):'');
 if(e.state==='downloading'&&e.waitingForShared&&e.sharedRouting)return who+T.waitShared(size(e.sharedRouting.doneBytes),size(e.sharedRouting.bytes));
 if(e.state==='downloading'){var x=[];if(e.totalBytes)x.push(T.of(e.doneBytes||0,e.totalBytes));
 if(e.bytesPerSecond)x.push(size(e.bytesPerSecond)+'/s');if(e.etaMinutes)x.push(T.left(dur(e.etaMinutes)));
@@ -529,6 +587,48 @@ if(j.ok)setMsg(mk,'Uploaded '+file.name+'.',true);else setMsg(mk,'Upload of '+fi
 x.onerror=x.onabort=function(){delete uploads[key];setMsg(mk,'Upload of '+file.name+' failed: the connection was lost. The unfinished part is listed below; upload the file again.');load();};
 x.send(file);load();}
 $('upfile').onchange=function(){var f=this.files[0];if(f&&upTarget)upload(upTarget[0],upTarget[1],f);this.value='';};
+/* Organic Maps: the version the page works with, its file list (for the chooser) and the block at the bottom */
+function omVersion(){return $('om-version').value.trim()||String(om&&om.defaultVersion||'');}
+function omLoadList(key){var v=omVersion();if(omList&&omListVersion===v)return Promise.resolve(true);
+return post('regions/api/om/'+encodeURIComponent(v)+'/countries').then(function(j){if(!j.ok){done(j,key);return false;}
+omList=j.countries;omListVersion=v;var dl=$('om-list');dl.textContent='';omList.forEach(function(c){if(c.id==='World'||c.id==='WorldCoasts')return;
+dl.appendChild(el('option',{value:c.id},size(c.size)+(c.affiliations.length?' \u00b7 '+c.affiliations.join(', '):'')));});return true;});}
+function omState(rid){var ids=om&&om.assignments[rid];if(!ids)return'';var v=Number(omVersion()),have={};
+om.versions.forEach(function(x){if(x.version===v)x.files.forEach(function(f){have[f.id]=1;});});
+var missing=ids.filter(function(c){return!have[c];}).length;
+return'Organic Maps '+v+': '+ids.length+(ids.length===1?' file':' files')+', '+(missing?missing+' not downloaded':'ready');}
+function omForm(r){var box=el('details',{'class':'sec'}),key='om-'+r.id,mk=r.id+':om',rid=encodeURIComponent(r.id);
+var ids=(om&&om.assignments[r.id])||[];box.open=!!openForms[key];box.ontoggle=function(){openForms[key]=box.open;};
+box.appendChild(el('summary',null,'Organic Maps files'+(ids.length?' ('+ids.length+')':'')));
+function save(list){post('regions/api/'+rid+'/om',{countries:list,version:omVersion()}).then(function(j){done(j,mk,'Saved',function(){var c=cards[r.id];if(c)c._redo=true;});});}
+ids.forEach(function(c){var ln=el('div',{'class':'frow'});ln.appendChild(el('span',{'class':'st'},c));var b=el('button',{type:'button'},'Remove');
+b.onclick=function(){save(ids.filter(function(x){return x!==c;}));};ln.appendChild(b);box.appendChild(ln);});
+var inp=el('input',{type:'search',list:'om-list',placeholder:'file name, or a group such as Bayern',size:'40','data-def':''});inp.onfocus=function(){omLoadList(mk);};
+var add=el('button',{type:'button',title:'Adds the file, or every file of the group'},'Add');
+add.onclick=function(){var q=inp.value.trim();if(!q)return;omLoadList(mk).then(function(ok){if(!ok)return;
+var found=omList.filter(function(c){return c.id===q;});if(!found.length)found=omList.filter(function(c){return c.affiliations.indexOf(q)>=0;});
+if(!found.length){setMsg(mk,'No map file or group named '+q);return;}
+inp.value='';save(ids.concat(found.map(function(c){return c.id;}).filter(function(c){return ids.indexOf(c)<0;})));});};
+var row=el('div',{'class':'frow'});row.appendChild(inp);row.appendChild(add);
+if(ids.length){var dl=el('button',{type:'button'},'Download');dl.onclick=function(){post('regions/api/om/'+encodeURIComponent(omVersion())+'/download',{region:r.id}).then(function(j){done(j,mk,'Download started');});};row.appendChild(dl);}
+box.appendChild(row);box.appendChild(msgBox(mk));return box;}
+function omBlock(){if(!om)return;var vi=$('om-version');if(!vi.value&&document.activeElement!==vi)vi.value=om.defaultVersion;
+var info=[];info.push(om.requested.length?'car apps ask for version '+om.requested.join(', '):'no car app has asked for Organic Maps files yet');
+if(om.newest)info.push('newest release: '+om.newest);if(om.newestError)info.push('version check failed: '+om.newestError);
+$('om-info').textContent=info.join('; ');var jobs=$('om-jobs');jobs.textContent='';var active=0;
+om.jobs.forEach(function(x){if(x.state!=='failed')active++;jobs.appendChild(el('div',{'class':x.state==='failed'?'err':'sub'},x.version+' '+x.id+': '+x.state+(x.state==='running'&&x.total?' '+Math.round(100*x.downloaded/x.total)+'%':'')+(x.error?' ('+x.error+')':'')));});
+$('om-cancel').hidden=!active;var box=$('om-versions');box.textContent='';var total=0;
+om.versions.forEach(function(v){total+=v.bytes;var ln=el('div',{'class':'frow'}),names=v.files.map(function(f){return f.id;});
+ln.title=names.join(', ');ln.appendChild(el('b',{'class':'fn'},String(v.version)));ln.appendChild(el('span',{'class':'st sub'},v.files.length+' files, '+size(v.bytes)+(names.indexOf('World')<0||names.indexOf('WorldCoasts')<0?', World files missing':'')));
+var b=el('button',{type:'button'},'Delete');b.onclick=function(){if(confirm('Delete the Organic Maps files of version '+v.version+'?'))post('regions/api/om/'+v.version+'/delete').then(function(j){done(j,'om','Deleted '+v.version);});};
+ln.appendChild(b);box.appendChild(ln);});
+$('om-sum').textContent=om.versions.length?om.versions.map(function(v){return v.version;}).join(', ')+' \u00b7 '+size(total):'none';}
+$('om-download').onclick=function(){post('regions/api/om/'+encodeURIComponent(omVersion())+'/download').then(function(j){done(j,'om','Download started');});};
+$('om-cancel').onclick=function(){post('regions/api/om/cancel').then(function(j){done(j,'om');});};
+$('om-upload').onclick=function(){$('om-file').click();};
+$('om-file').onchange=function(){var f=this.files[0],v=omVersion();this.value='';if(!f)return;setMsg('om','Uploading '+f.name+'...',true);
+fetch('regions/api/om/'+encodeURIComponent(v)+'/upload/'+encodeURIComponent(f.name),{method:'PUT',headers:HDR,body:f})
+.then(function(r){return r.json();}).catch(function(){return{ok:false,error:'no connection to the add-on'};}).then(function(j){done(j,'om','Uploaded '+f.name);});};
 function fileRow(r,f){var key=r.id+'/'+f.kind,mk=r.id+':file',up=uploads[key],row=el('div',{'class':'frow'});
 row.title=f.file+(f.present?': '+stateText(f)+gzText(f):': no file');
 row.appendChild(el('b',{'class':'fn'},f.kind));row.appendChild(el('span',{'class':'sub fz'},f.present?size(f.size):'-'));
@@ -536,7 +636,7 @@ row.appendChild(el('b',{'class':'fn'},f.kind));row.appendChild(el('span',{'class
 var src=f.source,st=el('span',{'class':'st'},(f.present&&f.state!=='ready'?stateText(f):'')+(f.busy&&!up?' transfer running':''));
 if(src&&src.error)st.appendChild(el('div',{'class':'err'},'update check: '+src.error));
 row.appendChild(st);
-if(up){var bar=el('progress',{'class':'prog',max:'1'}),pt=el('span',{'class':'sub'});row.appendChild(el('span',{'class':'sub'},'uploading '+up.name));
+if(up){var bar=el('progress',{'class':'prog',max:'1'}),pt=el('span',{'class':'sub'});row.appendChild(el('span',{'class':'st sub',title:up.name},'uploading '+up.name));
 row.appendChild(bar);row.appendChild(pt);upEls[key]=[bar,pt];upShow(key);return row;}
 if(src&&src.update&&!f.busy){var ub=el('button',null,'Download update');ub.onclick=function(){ub.disabled=true;post('regions/api/'+encodeURIComponent(r.id)+'/files/'+f.kind+'/update').then(function(j){done(j,mk,'Download of the update started');});};row.appendChild(ub);}
 var b=el('button',null,f.present?'Replace...':'Upload...');b.onclick=function(){upTarget=[r.id,f.kind];$('upfile').click();};row.appendChild(b);
@@ -548,6 +648,7 @@ if(r.manifestProblem)live.appendChild(el('div',{'class':'err'},'manifest: '+r.ma
 r.problems.forEach(function(p){live.appendChild(el('div',{'class':'err'},p));});
 var box=carBox(r,devs);if(box)live.appendChild(box);live.appendChild(msgBox(r.id+':car'));
 r.files.forEach(function(f){live.appendChild(fileRow(r,f));});
+var ot=omState(r.id);if(ot)live.appendChild(el('div',{'class':'meta'},ot));
 (r.parts||[]).forEach(function(p){var ln=el('div',{'class':'frow'});ln.appendChild(el('span',{'class':'st sub'},(p.origin==='import'?'Partial import of ':'Unfinished upload of ')+p.kind+': '+size(p.size)+', '+ago(p.ageSeconds)+(p.running?' - transfer running':(p.origin==='import'?' - resumes with the same address, deleted after 24 h':' - deleted after 24 h'))));
 if(!p.running){var pb=el('button',null,'Discard');pb.onclick=function(){post('regions/api/'+encodeURIComponent(r.id)+'/parts/'+p.kind+'/discard').then(function(j){done(j,mk);});};ln.appendChild(pb);}
 live.appendChild(ln);});
@@ -562,7 +663,7 @@ var url=field('',{type:'url',placeholder:'https://example.org/oberpfalz.pmtiles'
 [['Kind',sel],['Address',url]].forEach(function(p){var l=el('label',null,p[0]);l.appendChild(p[1]);fm.appendChild(l);});
 imp.appendChild(fm);var ib=el('button',null,'Start import');
 ib.onclick=function(){ib.disabled=true;post('regions/api/'+id+'/import',{kind:sel.value,url:url.value}).then(function(j){ib.disabled=false;done(j,r.id+':imp','Import started',function(){card._redo=true;});});};
-imp.appendChild(ib);imp.appendChild(msgBox(r.id+':imp'));acts.appendChild(imp);
+imp.appendChild(ib);imp.appendChild(msgBox(r.id+':imp'));acts.appendChild(imp);acts.appendChild(omForm(r));
 var ed=el('details',{'class':'sec'}),ek='ed-'+r.id;ed.open=!!openForms[ek];ed.ontoggle=function(){openForms[ek]=ed.open;};ed.appendChild(el('summary',null,'Edit details'));
 var ef=el('div',{'class':'form'}),vals={};
 [['en','Name (English)',m.name.en],['de','Name (German)',m.name.de],['bounds','Bounds west,south,east,north',m.bounds?m.bounds.join(','):''],
@@ -634,11 +735,11 @@ d.appendChild(el('span',{'class':'sub url',title:t.url},'from '+t.url));
 if(t.error)d.appendChild(el('div',{'class':'err'},t.error));
 return d;}
 function render(j){var devs=j.devices||[],seen=Object.create(null),total=0,cnt={all:j.regions.length,car:0,run:0,upd:0,att:0,off:0};
-loaded=true;$('root').textContent=j.root;chargerLine(j.chargers);$('problem').textContent=j.problem||'';
+loaded=true;om=j.om||null;omBlock();$('root').textContent=j.root;chargerLine(j.chargers);$('problem').textContent=j.problem||'';
 j.regions.forEach(function(r){var c=cards[r.id];seen[r.id]=1;if(!c)c=cards[r.id]=makeCard();updateCard(c,r,devs);total+=r.totalBytes||0;
 ['car','run','upd','att','off'].forEach(function(k){if(c._i[k])cnt[k]++;});});
 Object.keys(cards).forEach(function(id){if(seen[id])return;var c=cards[id];[c.tr,c.dt].forEach(function(n){if(n.parentNode)n.parentNode.removeChild(n);});delete cards[id];
-['car','file','imp','ed','del'].forEach(function(k){delete msgs[id+':'+k];});});
+['car','file','imp','ed','del','om'].forEach(function(k){delete msgs[id+':'+k];});});
 $('rfilter').hidden=j.regions.length<6;if($('rfilter').hidden)$('rfilter').value='';
 var nc=reveal&&cards[reveal];reveal=null;if(nc){flt='all';$('rfilter').value='';}  // the region just created: in sight, with its controls
 counts=cnt;drawChips();drawHead();place(false);apply(!!nc);if(nc){toggle(nc,true);if(nc.tr.scrollIntoView)nc.tr.scrollIntoView({block:'nearest'});}
@@ -651,7 +752,7 @@ schedule(null);}
 function load(){fetch('regions/api/list',{headers:HDR}).then(function(r){return r.json();}).then(function(j){
 if(!j.ok){fail(j.error||'error');return;}  // a failed answer must not end the polling
 render(j);schedule(j);}).catch(function(){fail(null);});}
-function schedule(j){clearTimeout(timer);var busy=j&&((j.chargers&&j.chargers.running)||j.tasks.some(function(t){return t.state==='running'||t.state==='queued';})||j.regions.some(busyRegion));
+function schedule(j){clearTimeout(timer);var busy=j&&((j.chargers&&j.chargers.running)||j.tasks.some(function(t){return t.state==='running'||t.state==='queued';})||(j.om&&j.om.jobs.some(function(x){return x.state!=='failed';}))||j.regions.some(busyRegion));
 var devs=(j&&j.devices)||[];
 var pending=j&&j.regions.some(function(r){if(r.removeRequested)return true;if(!r.wanted)return false;
 return!devs.some(function(d){return d.regions.some(function(x){return x.id===r.id&&x.state==='installed';});});});
@@ -674,7 +775,7 @@ $('rescan').onclick=function(){var b=this;b.disabled=true;post('regions/api/resc
 $('create').onclick=function(){post('regions/api/create',{id:$('n-id').value,name_en:$('n-en').value,name_de:$('n-de').value,bounds:$('n-bounds').value,
 version:$('n-version').value,routingGroup:$('n-group').value,source:$('n-source').value,license:$('n-license').value}).then(function(j){
 done(j,'create','Region created',function(){reveal=j.manifest&&j.manifest.id||null;['id','en','de','bounds','version','group','source','license'].forEach(function(k){$('n-'+k).value='';});});});};
-msgEls.top=$('topmsg');msgEls.create=$('create-msg');
+msgEls.top=$('topmsg');msgEls.create=$('create-msg');msgEls.om=$('om-msg');
 load();
 })();
 """

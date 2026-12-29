@@ -41,7 +41,7 @@ from .browser_resume import ResumeMixin
 from .config import ARCHIVE_EXTS
 from .session_guard import SESSION_GUARD_TAG
 from .link_resolver import Resolution, SafeFetcher, is_ad_url, is_consent_url, resolve_link, unwrap_fully
-from .netguard import BlockedURL, check_navigation_url, safe_download_name
+from .netguard import BlockedURL, check_navigation_url, plain_url, safe_download_name
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ FRAME_GAP = 0.05  # seconds between two frames asked of Chromium (about 20 per s
 POPUP_GESTURE_SECONDS = 3.0  # a new tab / window opened this long after a click or key press of the viewer was asked for
 # what belongs to one tab: swapped as a whole when another tab is shown (see EmbeddedBrowser._select)
 TAB_FIELDS = ("_target", "_session", "_main_frame", "url", "title", "_intended", "_nav_until", "_commits", "_redirects",
-              "_gate_redirects", "_seen_docs", "_ad_retries", "_refused")
+              "_gate_redirects", "_seen_docs", "_ad_retries", "_refused", "_page")
 NEW_TAB_URL = "about:blank#car-media-hub-tab"  # marks the tab the add-on creates itself
 POPUP_GRACE_SECONDS = 4.0  # an asked-for window may take this long to learn its address (or to start a download) before it is closed
 CAST_TRIES = 12  # Chromium refuses the screencast while a page is being committed ("Not attached to an active page"): asked again
@@ -133,6 +133,11 @@ def _guard_request_url(url: str) -> None:
         check_navigation_url(url)
     elif scheme not in ("about", "blob", "data"):
         raise BlockedURL("only http and https addresses can be opened")
+
+
+def _web_page(url: str) -> str:
+    """``url`` when it is a page of the web (not about:blank or an error page), else ""."""
+    return url if url.lower().startswith(("http://", "https://")) else ""
 
 
 class _Cdp:
@@ -336,6 +341,7 @@ class EmbeddedBrowser(ResumeMixin):
         self._seen_docs: dict[str, int] = {}  # page addresses loaded since the last click or address (a repeated one is a loop)
         self._ad_retries = 0  # times an advertising page was replaced by the intended address since the last click or address
         self._refused: tuple[str, str] | None = None  # (address, why) of the page the gate refused since the last click or address
+        self._page = ""  # the last web page the tab really showed; a new tab starts with the page that opened it
 
     @property
     def cfg(self) -> Any:
@@ -384,18 +390,18 @@ class EmbeddedBrowser(ResumeMixin):
 
     def _note_redirect(self, url: str) -> None:
         self._redirects += 1
-        log.info("browser: redirect %d to %s", self._redirects, url)
+        log.info("browser: redirect %d to %s", self._redirects, plain_url(url))
         if self._redirects > MAX_REDIRECTS:
             self._redirects = 0
             self._spawn(self._break_loop(url))
 
     async def _break_loop(self, url: str) -> None:
-        log.warning("browser: more than %d redirects, stopped at %s", MAX_REDIRECTS, url)
+        log.warning("browser: more than %d redirects, stopped at %s", MAX_REDIRECTS, plain_url(url))
         await self._cmd("Page.stopLoading")
         await self._cmd("Page.navigate", {"url": "about:blank"})  # ends the scripts that keep redirecting
         await asyncio.sleep(1.0)
         self._broadcast({"t": "notice", "big": True, "open": self._intended,
-                         "message": f"Stopped after more than {MAX_REDIRECTS} redirects (at {url}). The site keeps "
+                         "message": f"Stopped after more than {MAX_REDIRECTS} redirects (at {plain_url(url)}). The site keeps "
                                     "sending the browser on; it may need a cookie, a captcha or a step that this "
                                     "browser cannot do. Open it in your own browser (the arrow next to the title)."})
 
@@ -482,15 +488,15 @@ class EmbeddedBrowser(ResumeMixin):
         try:
             if block:
                 url = params.get("request", {}).get("url", "")
-                log.info("browser: request blocked to %s (%s)", url, why or "too many redirects")
+                log.info("browser: request blocked to %s (%s)", plain_url(url), why or "too many redirects")
                 if main:
                     self._refused = (url, why or f"more than {ALLOWED_REDIRECTS} redirects after one click")
                 await self._cmd("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"})
                 if why:  # the page itself was refused: nothing is shown, so the reason takes its place; a frame is a small note
-                    self._broadcast({"t": "notice", "message": f"Blocked (to {url}): {why}.", "big": bool(main), "open": self._intended if main else ""})
+                    self._broadcast({"t": "notice", "message": f"Blocked (to {plain_url(url)}): {why}.", "big": bool(main), "open": self._intended if main else ""})
                 else:
                     self._broadcast({"t": "notice", "big": bool(main), "open": self._intended if main else "",
-                                     "message": f"Redirect blocked (to {url}): more than {ALLOWED_REDIRECTS} redirects after one click."})
+                                     "message": f"Redirect blocked (to {plain_url(url)}): more than {ALLOWED_REDIRECTS} redirects after one click."})
             else:
                 await self._cmd("Fetch.continueRequest", {"requestId": request_id})
         except (BrowserError, asyncio.TimeoutError) as exc:
@@ -520,7 +526,7 @@ class EmbeddedBrowser(ResumeMixin):
             try:
                 _guard_request_url(url)
             except BlockedURL as exc:
-                log.info("browser: request blocked to %s (%s)", url, exc)
+                log.info("browser: request blocked to %s (%s)", plain_url(url), exc)
                 await self._cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}, session)
             else:
                 await self._cdp.send("Fetch.continueRequest", {"requestId": request_id}, session)
@@ -570,7 +576,7 @@ class EmbeddedBrowser(ResumeMixin):
             return
         if self._loading:  # still waiting for the page: asked again when it is committed (or given up)
             return
-        log.warning("browser: no picture of %s after %.0f s; taking a screenshot", self.url or "the page", PICTURE_WAIT)
+        log.warning("browser: no picture of %s after %.0f s; taking a screenshot", plain_url(self.url) or "the page", PICTURE_WAIT)
         await self._cast(True)
         await self._shot()
         if self._latest is None and self._viewers:
@@ -953,6 +959,7 @@ class EmbeddedBrowser(ResumeMixin):
         A tab is made by the add-on (not the page), so every request of it passes the gate from the first one on."""
         async with self._tab_lock:
             async with self._cast_lock:
+                opener = self._page
                 await self._stop_cast_for_swap()
                 if len(self._tabs) < MAX_TABS:
                     shown = {name: getattr(self, name) for name in TAB_FIELDS}
@@ -980,6 +987,7 @@ class EmbeddedBrowser(ResumeMixin):
                 self._nav_until = time.monotonic() + NAV_WINDOW  # asked for by the click: not a redirect
                 self._commits = self._redirects = self._gate_redirects = 0
                 self._intended, self._refused, self._seen_docs = "", None, {}
+                self._page = opener  # an address that is a file never becomes a page of its own
                 await self._show_tab()
             await self._cmd("Page.navigate", {"url": url})
 
@@ -998,6 +1006,7 @@ class EmbeddedBrowser(ResumeMixin):
         self._latest = None
         self._requested = None
         self._nonce = 0
+        self._page = ""
         self._casting = False
         self._loading = False
         if self._loading_timer:
@@ -1064,6 +1073,7 @@ class EmbeddedBrowser(ResumeMixin):
                 return
             if method == "Page.frameNavigated" and not params.get("frame", {}).get("parentId"):
                 parked["_main_frame"] = params["frame"].get("id", parked["_main_frame"])
+                parked["_page"] = _web_page(params["frame"].get("url", "")) or parked["_page"]
                 return
             if method == "Page.javascriptDialogOpening":
                 self._spawn(self._cdp.send("Page.handleJavaScriptDialog", {"accept": True}, session))
@@ -1117,13 +1127,17 @@ class EmbeddedBrowser(ResumeMixin):
         elif method == "Page.frameNavigated":
             frame = params.get("frame", {})
             if session == self._session and not frame.get("parentId"):
-                log.info("browser: page loaded %s", frame.get("url", ""))
+                log.info("browser: page loaded %s", plain_url(frame.get("url", "")))
+                self._page = _web_page(frame.get("url", "")) or self._page
                 self._main_frame = frame.get("id", self._main_frame)
                 self._commits += 1
                 if self._commits > 1:  # a page that was not asked for: sent on by a script or a refresh
                     self._note_redirect(frame.get("url", ""))
                 self._after_commit(frame.get("url", ""))
                 self._end_loading()  # the new page is committed
+        elif method == "Page.navigatedWithinDocument":  # a page that changes its address by script
+            if session == self._session and params.get("frameId") == self._main_frame:
+                self._page = _web_page(params.get("url", "")) or self._page
         elif method == "Fetch.requestPaused":
             if session == self._session:
                 self._spawn(self._gate(params))
@@ -1215,7 +1229,7 @@ class EmbeddedBrowser(ResumeMixin):
         opener = str(info.get("openerId") or "")
         wanted = time.monotonic() <= self._open_until and (not opener or opener == self._target)
         if not wanted:
-            log.info("browser: a new tab (%s) that nobody asked for was closed", str(info.get("url", ""))[:120])
+            log.info("browser: a new tab (%s) that nobody asked for was closed", plain_url(str(info.get("url", "")))[:120])
             self._close_popup(target)
             return
         self._open_until = 0.0  # one new tab per click: a second window of the same click is an advertisement
@@ -1259,7 +1273,7 @@ class EmbeddedBrowser(ResumeMixin):
             if is_ad_url(url):
                 log.info("browser: a new tab with an advertising address was closed: %s", url[:200])
                 return
-            log.info("browser: opening in another tab: %s", url[:200])
+            log.info("browser: opening in another tab: %s", plain_url(url)[:200])
             try:
                 await self.open_in_new_tab(url)
             except (BrowserError, KeyError, asyncio.TimeoutError) as exc:
@@ -1282,6 +1296,7 @@ class EmbeddedBrowser(ResumeMixin):
         frame = str(params.get("frameId") or "")
         others = {t["_main_frame"]: i for i, t in enumerate(self._tabs) if t is not None and t["_main_frame"]}
         tab = 1 + others.get(frame, self._tab_index)
+        link = urlsplit(plain_url(str(params.get("url", "")))).hostname or "an unknown address"  # only the host: the path may hold a token too
         if time.monotonic() > self._gesture_until:
             reason = "blocked: it started without a click or key press in this browser"
         elif frame and self._main_frame and frame != self._main_frame and frame not in others and frame not in self._popups:  # (an older Chromium sends no frameId: the click alone counts)
@@ -1296,13 +1311,13 @@ class EmbeddedBrowser(ResumeMixin):
         }
         if reason:
             self.downloads[guid]["ended"] = time.time()
-            log.warning("browser: download %s refused (%s) from %s", suggested[:80], reason, str(params.get("url", ""))[:200])
+            log.warning("browser: download %s refused (%s) from %s", suggested[:80], reason, link)
             self._spawn(self._cancel_quietly(guid))
         else:
             self._gesture_until = 0.0  # one download per click: the next one needs the next click
             self._dl_names[guid] = name or ""
-            self._track(guid, name or "", str(params.get("url", "")))
-            log.info("browser: download %s started (%s)", name, params.get("url", ""))
+            self._track(guid, name or "", str(params.get("url", "")), self._tabs[others[frame]]["_page"] if frame in others else self._page)
+            log.info("browser: download %s started (from %s)", name, link)
         self._prune_rows()
         self._broadcast(self._status())
 
@@ -1483,8 +1498,8 @@ class EmbeddedBrowser(ResumeMixin):
         try:
             check_navigation_url(url)  # http(s) only, no private / local / internal host
         except BlockedURL as exc:
-            raise BrowserError(f"{url[:300]} is not opened: {exc}") from None
-        log.info("browser: opening %s", url)
+            raise BrowserError(f"{plain_url(url)[:300]} is not opened: {exc}") from None
+        log.info("browser: opening %s", plain_url(url))
         self._user_action(gesture)
         try:
             await self._cmd("Page.stopLoading")  # whatever the previous page was still loading must not win
@@ -1494,10 +1509,10 @@ class EmbeddedBrowser(ResumeMixin):
         try:
             result = await self._cmd("Page.navigate", {"url": url})
         except asyncio.TimeoutError:
-            raise BrowserError(f"{url} did not answer in time") from None
+            raise BrowserError(f"{plain_url(url)} did not answer in time") from None
         error = str(result.get("errorText") or "")
         if error:
-            raise BrowserError(f"could not open {url}: {self._explain(url, error)}")
+            raise BrowserError(f"could not open {plain_url(url)}: {self._explain(url, error)}")
 
     def _explain(self, url: str, error: str) -> str:
         """Chromium's error text for a page that was not loaded, with the reason when the add-on itself refused it."""
@@ -1509,7 +1524,7 @@ class EmbeddedBrowser(ResumeMixin):
         if blocked:
             return f"blocked by the add-on's network filter ({blocked})"
         if error == "net::ERR_BLOCKED_BY_CLIENT" and self._refused:
-            return f"blocked (to {self._refused[0]}): {self._refused[1]}"
+            return f"blocked (to {plain_url(self._refused[0])}): {self._refused[1]}"
         if error == "net::ERR_ABORTED":
             return "it is not a page (a file download, or the load was stopped); files are only taken after a click inside this browser"
         return error
@@ -1540,26 +1555,30 @@ class EmbeddedBrowser(ResumeMixin):
         self._intended = res.url
         return res.url
 
-    async def open_item(self, source: str, item_id: str, url: str, nonce: str = "") -> bool:
+    async def open_item(self, source: str, item_id: str, url: str, nonce: str = "", again: str = "") -> bool:
         """The viewer page was opened for a feed item; go to its page. Only a reconnect of the same viewer page (same
         ``nonce``, made at the click) keeps the page as it is, so a new click always shows the item's own page.
-        Returns whether a new page is being loaded."""
-        wanted = (source, item_id, url, nonce)
+        ``again``: the id of a kept download whose page is opened instead. Returns whether a new page is being loaded."""
+        wanted = (source, item_id, url or again, nonce)
         if self._requested == wanted:
             return False
         if nonce.isdigit() and self._nonce and int(nonce) < self._nonce:
             log.info("browser: ignored a request that is older than the last click (%s)", url)
             return False  # an old viewer page reconnecting after a newer item was opened
+        page = self._again(again) if again else ""
         if nonce.isdigit():
             self._nonce = int(nonce)
         self._requested = wanted
-        self._item = (source, item_id) if source and item_id else None
+        if page:
+            url = page
+        else:
+            self._item = (source, item_id) if source and item_id else None
         if not url:
             return False
         await self.switch_tab(0)  # a feed item opens in the first tab
         self._begin_loading()
         try:
-            target = await self.resolve_item_url(url)
+            target = page or await self.resolve_item_url(url)
             await self.navigate(target, gesture=False)  # the page of a feed item is not a click on a download
         except BaseException:
             self._intended = ""
@@ -1585,6 +1604,8 @@ class EmbeddedBrowser(ResumeMixin):
             self.resume_download(str(message.get("id", "")))
         elif kind == "unpack":
             self.unpack_download(str(message.get("id", "")))
+        elif kind == "again":
+            await self.navigate(self._again(str(message.get("id", ""))), gesture=False)
         elif kind == "delete":
             await self.delete_download(str(message.get("id", "")))
         elif kind == "mouse":
@@ -1694,7 +1715,7 @@ class EmbeddedBrowser(ResumeMixin):
         try:
             q = request.query
             try:
-                await self.open_item(q.get("src", ""), q.get("item", ""), q.get("url", ""), q.get("n", ""))
+                await self.open_item(q.get("src", ""), q.get("item", ""), q.get("url", ""), q.get("n", ""), q.get("again", ""))
             except (BrowserError, asyncio.TimeoutError) as exc:  # the item's page was refused or did not load: say so in its place
                 log.warning("browser: %s", exc)
                 viewer.push_text(json.dumps({"t": "notice", "big": True, "message": str(exc) or "the browser did not answer in time"}))
@@ -1779,7 +1800,7 @@ body{position:fixed;inset:0;margin:0;font:14px system-ui,sans-serif;background:#
 #msg[hidden],#dl:empty{display:none}
 #dl{max-height:20vh;overflow:auto;padding:4px 10px;font-size:13px;background:rgba(32,33,36,.92)}
 #dl::-webkit-scrollbar{width:8px}#dl::-webkit-scrollbar-button{display:none}#dl::-webkit-scrollbar-thumb{background:#666;border-radius:4px}
-#dl div{padding:2px 0}.warn{color:#ffcc80}.ok{color:#a5d6a7}
+#dl div{padding:2px 0;overflow-wrap:anywhere}.warn{color:#ffcc80}.ok{color:#a5d6a7}
 </style>@@GUARD@@</head><body>
 <div id="bar">
 <a href="./" id="back">&#9664; Media</a>
@@ -1959,7 +1980,7 @@ function renderDownloads(list){
     }
     if (d.state === 'running') act('Stop', 'cancel');
     if (d.state === 'paused'){
-      act('Resume', 'resume'); act('Unpack what is there', 'unpack');
+      act('Resume', 'resume'); if (d.again) act('Open the ' + d.again, 'again'); act('Unpack what is there', 'unpack');
       act('Delete', 'delete', 'Delete the saved part of ' + d.name + '?');
     }
     dl.appendChild(row);

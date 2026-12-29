@@ -184,6 +184,7 @@ details.panel>summary::before{content:'▸';color:var(--mute)}
 details.panel[open]>summary::before{content:'▾'}
 details.panel[open]>summary{margin-bottom:4px}
 .sub{font-size:.8rem;color:var(--mute)}
+.sub,.error,.warn,.banner{overflow-wrap:anywhere} /* a file name without spaces must not make the page wider than the screen */
 .error{color:var(--bad);font-size:.85rem}
 .warn{color:var(--warn);font-size:.85rem}
 .status{font-size:.7rem;padding:1px 7px;border-radius:8px;background:#6b6b73;color:#fff;white-space:nowrap}
@@ -212,6 +213,7 @@ input[type=search]{flex:1 1 110px}
 .entry .msg{flex-basis:100%;white-space:normal}
 .entry button.toggle{background:none;color:var(--info);padding:4px 0;text-align:left;font-size:.95rem;font-weight:600;min-height:0;word-break:break-word}
 .entry progress{flex:1 1 100%;margin:0}
+.dl .name{flex-basis:100%}.dl .sub{white-space:normal} /* the name has its own line, the buttons are below it */
 .children{margin:0 0 4px 6px;padding-left:8px;border-left:2px solid var(--line)}
 .feedlink,.feedlink:visited{color:var(--info);word-break:break-word;text-decoration:none}.feedlink:hover{text-decoration:underline}
 .feedlink.name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;padding:3px 0}
@@ -963,8 +965,9 @@ function loadDownloads(){
     $('dl-box').hidden = !list.length;
     clear(box);
     list.forEach(function(it){
-      var row = el('div', 'entry');
-      row.appendChild(el('span', 'name', it.name));
+      var row = el('div', 'entry dl'), name = el('span', 'name', it.name);
+      name.title = it.name;
+      row.appendChild(name);
       if (it.state === 'running'){
         var line = it.total
           ? fmtBytes(it.received) + ' / ' + fmtBytes(it.total) + ' (' + Math.round(100 * it.received / it.total) + '%)'
@@ -978,9 +981,15 @@ function loadDownloads(){
         if (!it.total) bar.removeAttribute('value');
         row.appendChild(bar);
       } else if (it.state === 'paused'){
-        row.appendChild(el('span', 'sub', 'paused at ' + fmtBytes(it.received) + (it.total
+        row.appendChild(el('span', 'sub msg', 'paused at ' + fmtBytes(it.received) + (it.total
           ? ' / ' + fmtBytes(it.total) + ' (' + Math.round(100 * it.received / it.total) + '%)' : '')));
         dlButton(row, it, 'Resume', 'resume', 'Continues where it stopped');
+        if (it.again){
+          var again = el('button', 'small', 'Open the ' + it.again);  /* "page", or "site" when only that is known */
+          again.title = 'Opens ' + it.site + ' in the embedded browser: start the download there again, the saved part is then used';
+          again.addEventListener('click', function(){ location.href = 'viewer?again=' + encodeURIComponent(it.id) + '&n=' + Date.now(); });
+          row.appendChild(again);
+        }
         dlButton(row, it, 'Unpack what is there', 'unpack', 'Adds the complete files of the unfinished archive as an incomplete release');
         dlButton(row, it, 'Delete', 'delete', 'Deletes the saved part', 'Delete the saved part of ' + it.name + '?');
       } else if (it.state === 'done'){

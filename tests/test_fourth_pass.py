@@ -50,7 +50,13 @@ def _mess(base: Path) -> Path:
     os.mkfifo(d / "a" / "pipe")
     os.symlink("/etc/passwd", d / "a" / "b" / "link")
     sock = socket.socket(socket.AF_UNIX)
-    sock.bind(str(d / "sock"))
+    # bound by its short name: the full path of the temporary folder is too long for a socket address on macOS
+    here = os.getcwd()
+    os.chdir(d)
+    try:
+        sock.bind("sock")
+    finally:
+        os.chdir(here)
     sock.close()
     return d
 

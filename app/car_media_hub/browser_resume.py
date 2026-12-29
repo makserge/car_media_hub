@@ -19,6 +19,7 @@ from .archive import ArchiveError, salvage
 from .browser_partial import CHUNK, PartialStore, Policy, Rest, ResumeLater, ResumeRefused, open_rest
 from .config import ARCHIVE_EXTS
 from .diskspace import NoSpaceError, ensure_free, is_no_space_error
+from .netguard import plain_url
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,31 @@ BACKOFF = (10, 30, 60, 120, 300, 600)  # seconds between tries that brought no d
 RESERVE_BYTES = 1024**3  # free space a continued download leaves
 HOUSEKEEPING_SECONDS = 3600.0
 CANCEL_WAIT = 10.0
+
+
+def _origin(url: str) -> str:
+    """``https://host/`` of a web address, else ""."""
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return ""
+    host = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme.lower()}://{host}{f':{port}' if port else ''}/"
+
+
+def page_again(piece: dict[str, Any]) -> tuple[str, str]:
+    """(address to open to start this download again, what it is). "page": the page the download was started on. "site":
+    only the start page of its site is known (pieces of older versions). ("", "") when there is no web address."""
+    if _origin(piece["page"]):
+        return piece["page"], "page"
+    referer = piece["referer"]
+    if _origin(referer) and referer != _origin(referer) and referer != piece["url"].split("#")[0]:
+        return referer, "page"  # before 0.0.19 the page was kept only as the referer, whole when the file is on the same site
+    site = _origin(referer) or _origin(piece["url"])
+    return site, "site" if site else ""
 
 
 class ResumeMixin:
@@ -61,13 +87,14 @@ class ResumeMixin:
         self._broadcast(self._status())
 
     # ---- what Chromium's own download does
-    def _track(self, guid: str, name: str, url: str) -> None:
+    def _track(self, guid: str, name: str, url: str, source: str = "") -> None:
+        """``source``: the page the download was started on."""
         page = self.url or ""
         referer = ""
         if urlsplit(page).scheme in ("http", "https"):  # as a browser sends it: the whole address only to the same site
             a, b = urlsplit(page), urlsplit(url)
             referer = page.split("#")[0] if (a.scheme, a.netloc) == (b.scheme, b.netloc) else f"{a.scheme}://{a.netloc}/"
-        self._pieces[guid] = {"id": guid, "name": name, "url": url, "referer": referer, "total": 0,
+        self._pieces[guid] = {"id": guid, "name": name, "url": url, "referer": referer, "page": source, "total": 0,
                               "item": list(self._item) if self._item else None}
         self._live[guid] = {"moved": time.time(), "received": 0, "ended": asyncio.Event(), "tries": 0}
 
@@ -89,10 +116,10 @@ class ResumeMixin:
                 self._spawn(self._keep(guid))
         if total and not live.get("matched"):
             live["matched"] = True
-            old = next((g for g, row in self.downloads.items() if g != guid and row["state"] == "paused"
-                        and row["total"] == total and g not in self._jobs), None)
-            if old:
-                self._spawn(self._continue_with(old, guid))
+            same = [g for g, row in self.downloads.items() if g != guid and row["state"] == "paused"
+                    and row["total"] == total and g not in self._jobs]
+            if same:  # of several files of this size the one with the same name
+                self._spawn(self._continue_with(min(same, key=lambda g: self.downloads[g]["name"] != piece["name"]), guid))
 
     async def _keep(self, guid: str) -> bool:
         """Make sure Chromium cannot delete the unfinished file any more."""
@@ -162,9 +189,16 @@ class ResumeMixin:
         piece = self._pieces.get(guid)
         if piece is not None:
             piece["total"] = row["total"] or piece["total"]
+            self._note_page(row, piece)
             self._spawn(self._save(piece))
         log.info("browser: download %s paused at %d bytes%s", row["name"], row["received"], f" ({note})" if note else "")
         self._changed()
+
+    @staticmethod
+    def _note_page(row: dict[str, Any], piece: dict[str, Any]) -> None:
+        """What the viewer may know of the page: which kind it is and its host, not the address (it may hold a token)."""
+        url, row["again"] = page_again(piece)
+        row["site"] = urlsplit(url).hostname or ""
 
     async def _save(self, piece: dict[str, Any]) -> None:
         async with self._store_lock:
@@ -256,7 +290,7 @@ class ResumeMixin:
             return
         row = self.downloads[old]
         before = dict(piece)
-        piece.update(url=fresh["url"], referer=fresh["referer"])
+        piece.update(url=fresh["url"], referer=fresh["referer"], page=fresh["page"])
         rest: Rest | None = None
         taken = False
         row["state"] = "checking"
@@ -439,6 +473,19 @@ class ResumeMixin:
         self._start_job(guid)
         return True
 
+    def _again(self, guid: str) -> str:
+        """The address to open to start a kept download again; its feed item becomes the opened one."""
+        from .browser import BrowserError  # (browser.py imports this module)
+
+        piece = self._pieces.get(guid)
+        url = page_again(piece)[0] if piece else ""
+        if not url:
+            raise BrowserError("The page of this download is not known any more (the download ended or was deleted).")
+        self._intended = ""  # not a feed link: no advertising guard
+        self._item = tuple(piece["item"]) if piece.get("item") else None
+        log.info("browser: opening the page of the download %s again: %s", piece["name"], plain_url(url))
+        return url
+
     async def delete_download(self, guid: str) -> bool:
         """Delete the saved piece of a paused download."""
         row = self.downloads.get(guid)
@@ -510,10 +557,11 @@ class ResumeMixin:
             total = record.get("total") if isinstance(record.get("total"), int) else 0
             item = record.get("item")
             self._pieces[guid] = {"id": guid, "name": record["name"], "url": record["url"], "referer": str(record.get("referer") or ""),
-                                  "total": total, "item": item if isinstance(item, list) and len(item) == 2 else None}
+                                  "page": str(record.get("page") or ""), "total": total, "item": item if isinstance(item, list) and len(item) == 2 else None}
             size = self._store.size(guid)
             self.downloads[guid] = {"id": guid, "name": record["name"], "state": "paused", "received": size, "total": total,
                                     "speed": 0.0, "t": time.time(), "r": size, "note": "from before the restart", "tab": 0}
+            self._note_page(self.downloads[guid], self._pieces[guid])
 
     async def housekeep(self) -> None:
         """Delete pieces that are too old, and the oldest ones when the disk is almost full."""

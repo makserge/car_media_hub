@@ -205,6 +205,7 @@ def test_extractor_kwargs_drop_privileges_and_cap_resources():
 
 
 @posix
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS does not apply RLIMIT_AS; the add-on runs on Linux")
 def test_limits_are_applied_in_the_child():
     code = "import resource as r;print(*[r.getrlimit(getattr(r,n))[0] for n in ('RLIMIT_AS','RLIMIT_FSIZE','RLIMIT_NOFILE','RLIMIT_NPROC','RLIMIT_CORE')])"
     out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,

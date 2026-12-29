@@ -100,7 +100,7 @@ configuration:
     description: Upper limit of all temporary plain copies together; the oldest are deleted first. A file larger than this is not unpacked. Default 12.
   charger_refresh_days:
     name: Update check (days)
-    description: How often the add-on looks for a newer charger register and newer imported map files (1-365 days). It only looks; you download on the Maps and data page. 0 turns the automatic check off. Needs internet access. Default 7.
+    description: How often the add-on looks for a newer charger register, newer imported map files and, when Organic Maps files are used, a newer data version (1-365 days). It only looks; you download on the Maps and data page. 0 turns the automatic check off. Needs internet access. Default 7.
   vehicle_export_enabled:
     name: Accept vehicle values from the car app
     description: Store the vehicle signals (state of charge, power, 12 V, temperatures ...) that the car app sends to POST /api/vehicle/samples (needs sync_enabled), publish them as sensor.car_media_hub_vehicle_* and show them on the Vehicle page. Default on.

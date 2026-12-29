@@ -354,6 +354,8 @@ async def amain() -> None:
 
                 chargers.on_update, map_updates.on_update = announce("chargers"), announce("maps")
                 await map_updates.start()
+                regions.om.on_update = announce("om")
+                await regions.om.start_checks(cfg.charger_refresh_days)
                 await chargers.start()
             except Exception:  # noqa: BLE001 - optional too
                 logger.exception("Starting the charger database refresh failed")

@@ -578,7 +578,7 @@ async def test_a_wrong_plain_hash_in_the_descriptor_marks_the_file_damaged(root)
         await m.stop()
 
 
-async def test_a_copied_cache_does_not_vouch_for_a_copied_folder(root, tmp_path):
+async def test_a_copied_cache_does_not_vouch_for_a_copied_folder(root, tmp_path, monkeypatch):
     first = tmp_path / "share1"
     make_region(first, "dup-1", routing=True)
     m = await new_mgr(first)
@@ -589,8 +589,8 @@ async def test_a_copied_cache_does_not_vouch_for_a_copied_folder(root, tmp_path)
     shutil.copytree(first / "dup-1", root / "dup-1")  # includes .store-cache.json: new inodes, so it does not match
     for p in (root / "dup-1").iterdir():
         old(p)
+    monkeypatch.setattr(R.HashWorker, "submit", lambda *a: None)  # no worker: the files stay unverified
     m2 = await new_mgr(root)
-    m2._hasher.stop()  # no worker: the files stay unverified
     try:
         regions = await m2.rescan()
         assert all(f.sha256 is None for f in regions[0].files.values())

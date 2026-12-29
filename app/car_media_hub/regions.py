@@ -363,6 +363,12 @@ class Region:
     parts: list[dict[str, Any]] = field(default_factory=list)  # unfinished .upload-* / .import-* files
     foreign: bool = False  # files.json of a layout this add-on does not know: the files are ignored
     legacy_transfer: bool = False  # an old transfer.json is on disk (cleaned up by the manager)
+    om: list[str] = field(default_factory=list)  # Organic Maps files chosen for the region (om.json)
+
+    @property
+    def has_map(self) -> bool:
+        """A map file for older car apps, or Organic Maps files for newer ones: either makes a region installable."""
+        return "map" in self.files or bool(self.om)
 
 
 def _stat_regular(path: Path) -> os.stat_result | None:
@@ -606,6 +612,8 @@ def _read_region(directory: Path, region_id: str, now: float) -> Region:
                                entry, stamps if verified else None, leftover)
         updated = max(updated, newest / 1e9)
     region = Region(region_id, manifest, manifest_problem, files, problems, updated, read_want(directory, now), _scan_parts(directory))
+    from .om_maps import read_assignment  # om_maps imports this module
+    region.om = read_assignment(directory)
     region.foreign = desc.foreign
     region.legacy_transfer = os.path.lexists(directory / store.LEGACY_TRANSFER)
     return region
@@ -653,7 +661,8 @@ def build_catalogue(
     Per file: ``kind``, ``name``, ``url``, ``bytes`` (``sizeBytes`` repeats it), ``sha256`` (of the plain file), and for a
     file stored as gzip ``transfer: {encoding: "gzip", url, bytes, sha256}`` (of the whole stored stream). A region whose hash is not
     known yet has ``state: "hashing"``, ``files: []`` (the app parser skips an entry without files) and ``hashing`` with
-    the progress of each file; only regions that have a map file are listed. ``install`` is true when the owner chose
+    the progress of each file; only regions that have a map file or Organic Maps files (om.json) are listed. An older car
+    app ignores a region without a map file. ``install`` is true when the owner chose
     "Install on car app" (and the region is ready), ``remove`` when the owner chose "Remove from car app".
     ``building`` holds the ``(region, kind)`` pairs an upload or import is writing right now: a region that gets a *new*
     file kind that way is ``state: "updating"`` with ``files: []`` (not offered, like ``hashing``) until the file is
@@ -676,7 +685,7 @@ def build_catalogue(
     order = install_order(regions)
     out: list[dict[str, Any]] = []
     for region in regions:
-        if "map" not in region.files:
+        if not region.has_map:
             continue
         group = region.manifest.get("routingGroup")
         sources: dict[str, tuple[Region, FileInfo]] = {k: (region, f) for k, f in region.files.items()}
@@ -973,6 +982,9 @@ class RegionManager:
         from .regions_devices import DeviceStore
 
         self.devices = DeviceStore(self.root / DEVICES_DIR, clock)
+        from .om_maps import OmStore
+
+        self.om = OmStore(self)  # Organic Maps .mwm files (.om/<version>/)
         self._want_lock = asyncio.Lock()
         self._snapshot: list[Region] | None = None
         self._snapshot_at = 0.0
@@ -1008,6 +1020,7 @@ class RegionManager:
         self._loop_task = asyncio.create_task(self._rescan_loop(), name="regions-rescan")
         if not self._ready_error:
             await self.resume_imports()
+            await self.om.start()
 
     async def resume_imports(self) -> int:
         """Start again the imports that an add-on restart interrupted (their address is in ``.import-<kind>.json``).
@@ -1092,6 +1105,7 @@ class RegionManager:
         jobs = [t.job for t in self._tasks.values() if t.job is not None]
         if jobs:
             await asyncio.gather(*jobs, return_exceptions=True)
+        await self.om.stop()
         await asyncio.to_thread(self._hasher.stop)
         await asyncio.to_thread(self._storer.stop)
         await asyncio.to_thread(self._plain.stop)
@@ -1360,6 +1374,12 @@ class RegionManager:
         return body
 
     # -- admin views
+    def _om_stored(self, region: Region) -> bool:
+        """A region of Organic Maps files alone is ready once one version holds all of them."""
+        if region.files:
+            return True
+        return any(all(c in self.om.ready(v) for c in region.om) for v in self.om.versions())
+
     async def overview(self) -> dict[str, Any]:
         regions = await self.snapshot()
         order = install_order(regions)
@@ -1394,8 +1414,8 @@ class RegionManager:
                 "wantedBy": region.want.get("wantedBy", ""), "removeRequested": region.want.get("removeRequested", False),
                 "removeAt": region.want.get("removeAt", ""),
                 "cancelled": region.want.get("cancelled", False), "cancelAt": region.want.get("cancelAt", ""),
-                "ready": "map" in region.files and all(f.sha256 for f in region.files.values()),
-                "hasMap": "map" in region.files,
+                "ready": region.has_map and all(f.sha256 for f in region.files.values()) and self._om_stored(region),
+                "hasMap": region.has_map,
                 "parts": [
                     {"kind": p["kind"], "origin": p["origin"], "size": p["size"], "ageSeconds": max(0, int(self._clock() - p["mtime"])),
                      "running": (region.id, p["kind"]) in self._busy}
@@ -1556,7 +1576,7 @@ class RegionManager:
     async def install_all(self, by: Any = "") -> list[str]:
         """Request the install of every region that has a map and is not requested yet (by id)."""
         regions = await self.snapshot()
-        return await self.set_wanted_many([r.id for r in regions if "map" in r.files], by)
+        return await self.set_wanted_many([r.id for r in regions if r.has_map], by)
 
     async def request_remove(self, region_id: str, by: Any = "") -> dict[str, Any]:
         """Ask the car app to remove a region (not wanted + removeRequested, until it reports it gone or 30 days)."""
