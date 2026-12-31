@@ -833,6 +833,7 @@ class EmbeddedBrowser(ResumeMixin):
         await self._prepare_page()
         self._casting = False
         self._idle_since = time.time()
+        self._blanked = False  # the session is over time and its pages were left, only a download keeps it
         self._spawn(self._watch())
         log.info("browser: ready, downloads are checked and handed to the 'browser' inbox %s", ready)
 
@@ -1044,7 +1045,7 @@ class EmbeddedBrowser(ResumeMixin):
         while self._alive():
             await asyncio.sleep(30)
             self._check_stalls()
-            if time.monotonic() - self._started_at > MAX_LIFETIME_SECONDS:
+            if time.monotonic() - self._started_at > MAX_LIFETIME_SECONDS and not await self._outlive_for_download():
                 log.info("browser: session limit reached, stopping (it starts again on the next use)")
                 self._resume_after_stop = True
                 await self.stop()
@@ -1057,6 +1058,24 @@ class EmbeddedBrowser(ResumeMixin):
                 return
         if not self._alive():  # Chromium ended by itself
             self._chromium_gone()
+
+    async def _outlive_for_download(self) -> bool:
+        """The session is over time. A download of Chromium's own keeps it: stopping would cut it off, and a link that
+        works once cannot be asked a second time. With no viewer the pages are left, so no web content goes on running."""
+        if not any(d["state"] == "running" and guid not in self._jobs for guid, d in self.downloads.items()):
+            return False
+        if self._viewers:
+            self._blanked = False
+        elif not self._blanked:
+            self._blanked = True
+            log.info("browser: session limit reached; kept until the download ends, its pages are left")
+            sessions = [self._session, *(tab["_session"] for tab in self._tabs if tab)]
+            for session in filter(None, sessions):
+                try:
+                    await self._cdp.send("Page.navigate", {"url": "about:blank"}, session)
+                except Exception as exc:  # noqa: BLE001 - a tab that is gone needs no leaving
+                    log.info("browser: a page could not be left: %s", exc)
+        return True
 
     # ---- DevTools events (called from the reader: only schedule work, never wait for an answer)
     def _on_event(self, method: str, params: dict[str, Any], session: str | None) -> None:

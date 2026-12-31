@@ -564,3 +564,19 @@ def test_open_the_page_prefers_the_feeds_link_of_the_item():
              "feed": "https://feed.example/item/7"}
     assert page_again(piece) == ("https://feed.example/item/7", "page")
     assert page_again({**piece, "feed": ""}) == ("https://host.example/download", "page")
+
+
+async def test_the_session_limit_does_not_cut_off_a_running_download(tmp_path):
+    browser = make(tmp_path)[0]
+    sent = []
+
+    class Cdp:
+        async def send(self, method, params=None, session=None):
+            sent.append((method, params, session))
+
+    browser._cdp, browser._session, browser._blanked = Cdp(), "s1", False
+    browser.downloads["g"] = {"state": "running"}
+    assert await browser._outlive_for_download() and await browser._outlive_for_download()
+    assert sent == [("Page.navigate", {"url": "about:blank"}, "s1")]
+    browser.downloads["g"]["state"] = "done"
+    assert not await browser._outlive_for_download()

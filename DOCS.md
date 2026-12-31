@@ -318,7 +318,7 @@ Measures:
   `supervisor` or `homeassistant`, `.local`/`.lan`/`.internal` names and port 25. The proxy connects to the checked
   address itself, so DNS rebinding does not help a page. The add-on's own ports (8099, 8100) are unreachable.
 - Limits: two renderer processes, a 384 MB script heap per renderer, three downloads at once, a session is ended after
-  4 hours, and Chromium, Xvfb and any helper of the browser user are killed when the browser stops or the add-on
+  4 hours (not while a download of its own runs: then its pages are left and it stops afterwards), and Chromium, Xvfb and any helper of the browser user are killed when the browser stops or the add-on
   shuts down.
 - Chromium comes from Debian's own repository (the image is based on Debian trixie, `build.yaml`), where the Debian
   security team publishes Chromium updates. The version is **fixed when the image is built**, so it only becomes

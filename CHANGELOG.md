@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.23
+
+- **A long download is no longer cut off after 4 hours.** The embedded browser is stopped at its session limit only when no
+  download of its own is running; until then its pages are left. A link that works once could not be continued afterwards.
+
 ## 0.0.22
 
 - **A release that brings nothing new says so.** It is listed as *nothing new*, with the library folders that already hold its
