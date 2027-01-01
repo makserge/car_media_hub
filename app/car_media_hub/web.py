@@ -160,14 +160,18 @@ def _render_row(rel: Any) -> str:
     if rel.error:
         error = f'<div class="{"warn" if waiting else "error"}">{"" if waiting else "Error: "}{e(rel.error)}</div>'
     label = {"approved": "added", "pending": "waiting", "empty": "nothing new"}.get(rel.status, rel.status)
-    discard = '<button class="danger small discard">Discard</button>' if waiting else ""
-    # one line (name, state, date; a problem right below it); the rest opens with a click. A waiting release is open:
-    # its Discard button is what the person looks for.
+    discard = ""
+    if waiting:  # on the line itself, so that a waiting release does not have to be open for it
+        label_attr = e("Discard " + str(rel.name), quote=True)
+        discard = (f'<button class="ghost small danger discard" title="Discard" aria-label="{label_attr}">'
+                   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'
+                   '</svg></button>')
+    # one line (name, state, date; a problem right below it); the rest opens with a click
     return (
-        f'<details class="rel" data-id="{e(rel.id, quote=True)}"{" open" if waiting else ""}>'
+        f'<details class="rel" data-id="{e(rel.id, quote=True)}">'
         f'<summary><span class="name">{e(rel.name)}</span><span class="status {e(rel.status, quote=True)}">{e(label)}</span>'
-        f'<span class="sub">{e(_fmt_time(rel.created_at)[5:])}</span>{already}{error}</summary>'
-        f'<div class="sub more">{" · ".join([e(_fmt_time(rel.created_at)), *bits])}</div>{"".join(more)}{discard}</details>'
+        f'<span class="sub">{e(_fmt_time(rel.created_at)[5:])}</span>{already}{error}{discard}</summary>'
+        f'<div class="sub more">{" · ".join([e(_fmt_time(rel.created_at)), *bits])}</div>{"".join(more)}</details>'
     )
 
 
@@ -201,8 +205,12 @@ details.panel[open]>summary{margin-bottom:4px}
 .status.approved{background:var(--okbg)}.status.declined,.status.failed{background:var(--badbg)}.status.pending{background:var(--warnbd)}
 button{font:inherit;font-size:.85rem;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;color:#fff;background:var(--btn);min-height:34px}
 button.small{padding:4px 10px;min-height:30px;font-size:.8rem}
-button.ghost,button.more{background:none;color:var(--info);border:1px solid var(--line)}
-button.more{display:block;width:100%;margin-top:4px}
+button.ghost{background:none;color:var(--info);border:1px solid var(--line)}
+/* the foot of a long list: how many rows show, and small buttons for more, all or fewer */
+.pager{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:4px 6px;border-top:1px solid var(--line);padding:5px 0 2px}
+.pager .sub{margin-right:auto}
+/* a list that was opened further: its foot stays at the lower edge of the window, so 'Show fewer' is never a long way down */
+.pager.open{position:sticky;bottom:0;background:var(--card)}
 button.danger{background:var(--badbg)}button:disabled{opacity:.5;cursor:default}
 button.ghost.danger{background:none;color:var(--bad)}
 [hidden]{display:none!important}
@@ -218,7 +226,20 @@ input[type=search]{flex:1 1 110px}
 .src .error{flex-basis:100%}
 .entry{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:4px 0;border-top:1px solid var(--line);min-height:34px}
 .entry .name{flex:1 1 0;min-width:45%;word-break:break-word}
-.entry .name .sub{margin-left:8px;white-space:normal}
+/* the library: the name on the left (a long one wraps there), size, files and date in columns on the right */
+.lib .name{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 10px}
+.lib .toggle,.lib .title{flex:1 1 15em;min-width:0;word-break:break-word}
+.lib .meta{flex:0 0 auto;font-variant-numeric:tabular-nums}
+.lib .meta span{display:inline-block;min-width:4.8em;text-align:right}.lib .meta span:last-child{min-width:6em}
+.lib button.icon{min-width:30px;height:30px}
+.children .lib .name{margin-right:38px} /* no button in an opened folder: its columns stay under those above */
+#library{container-type:inline-size}
+@container (max-width:480px){ /* a phone, or a narrow column: the figures are one line of text below the name */
+.lib .meta{flex-basis:100%}.lib .toggle+.meta{padding-left:11px}
+.lib .meta span,.lib .meta span:last-child{min-width:0}.lib .meta span:empty{display:none}
+.lib .meta span+span::before{content:'·';margin:0 .4em}
+.children .lib .name{margin-right:0}
+}
 .entry .sub{white-space:nowrap}
 .entry .msg{flex-basis:100%;white-space:normal}
 .entry button.toggle{background:none;color:var(--info);padding:4px 0;text-align:left;font-size:.95rem;font-weight:600;min-height:0;word-break:break-word}
@@ -233,9 +254,10 @@ input[type=search]{flex:1 1 110px}
 .dltable progress{display:inline-block;width:70px;height:6px;margin:0 8px 0 0;vertical-align:middle}
 .dltable .st-done{color:var(--ok)}.dltable .st-blocked,.dltable .st-failed{color:var(--bad)}.dltable .st-stalled{color:var(--warn)}
 .dltable .actions{width:1%;white-space:nowrap;text-align:right;padding-right:0}
-.dltable .actions .label{display:none}
-.dltable .actions button{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:34px;padding:0;margin-left:4px;vertical-align:middle}
-.dltable .actions svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+button.icon{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:34px;min-height:0;padding:0;vertical-align:middle}
+button.icon .label{display:none}
+button.icon svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.dltable .actions button{margin-left:4px}
 @media(max-width:900px){ /* a phone or a narrow window: each download is a block, the figures are named, the buttons stay on the right */
 .dltable,.dltable tbody{display:block}.dltable thead{display:none}
 .dltable tr{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;border-top:1px solid var(--line);padding:5px 0}
@@ -257,7 +279,15 @@ input[type=search]{flex:1 1 110px}
 .rel .name{flex:1 1 0;min-width:45%;word-break:break-word}
 .rel .name::before{content:'▸ ';color:var(--mute)}.rel[open] .name::before{content:'▾ '}
 .rel>summary .error,.rel>summary .warn{flex-basis:100%}
-.rel .more{padding:0 0 6px 14px;white-space:normal;word-break:break-word}.rel .more ul{margin:2px 0;padding-left:18px}.rel .more summary{cursor:pointer}.rel .discard{margin:0 0 6px 14px}
+.rel .more{padding:0 0 6px 14px;white-space:normal;word-break:break-word}.rel .more ul{margin:2px 0;padding-left:18px}.rel .more summary{cursor:pointer}
+/* waiting releases: one line each - name, why it waits, date, discard (the panel says "waiting" already) */
+#waiting .rel>summary{flex-wrap:nowrap;align-items:center}#waiting .status{display:none}
+#waiting .name{flex:0 1 auto;min-width:0}#waiting .rel>summary .warn{flex:1 1 0;min-width:0;order:1}
+#waiting .rel>summary .sub{order:2;margin-left:auto;white-space:nowrap}
+.rel .discard{order:3;display:inline-flex;align-items:center;justify-content:center;width:34px;height:30px;padding:0;flex:none}
+.rel .discard svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+@media(max-width:700px){#waiting .rel>summary{flex-wrap:wrap}#waiting .name{flex:1 1 0}
+#waiting .rel>summary .sub{order:1}#waiting .rel .discard{order:2}#waiting .rel>summary .warn{order:3;flex-basis:100%}}
 .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 12px;align-items:start}
 @media(max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.col-feed{order:-1}}
 details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;margin:4px 0;word-break:break-word}
@@ -272,13 +302,13 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 </div>
 </details>
 
-<div class="panel" id="dl-box" hidden>
-<h2>Browser downloads</h2>
+<details class="panel" id="dl-box" open hidden>
+<summary><h2>Browser downloads</h2><span class="sub" id="dl-count"></span></summary>
 <table class="dltable">
 <thead><tr><th>File</th><th>Status</th><th class="num">Downloaded</th><th class="num">Size</th><th class="num">Progress</th><th class="num">Speed</th><th class="num">Time left</th><th class="actions">Actions</th></tr></thead>
 <tbody id="dl-list"></tbody>
 </table>
-</div>
+</details>
 
 <div class="cols">
 <div class="col-main">
@@ -298,7 +328,7 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 <div id="decided">
 @@DECIDED@@
 </div>
-<button class="more" id="decided-more" hidden></button>
+<div class="pager" id="decided-more" hidden></div>
 </details>
 
 <details class="panel" id="library-box" open>
@@ -306,7 +336,7 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 <div class="row tools"><input type="search" id="library-filter" placeholder="Filter by name" aria-label="Filter the library" hidden><span class="grow"></span><button class="small ghost" id="library-refresh">Refresh</button></div>
 <div id="library"><p class="sub">Loading&hellip;</p></div>
 <p class="sub" id="library-none" hidden>Nothing matches the filter.</p>
-<button class="more" id="library-more" hidden></button>
+<div class="pager" id="library-more" hidden></div>
 <div class="error" id="library-error" hidden></div>
 </details>
 </div>
@@ -318,7 +348,7 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 <div class="row tools" id="feed-tools" hidden><input type="search" id="feed-filter" placeholder="Filter titles" aria-label="Filter the feed items"><select id="feed-state" aria-label="Which items"><option value="">All</option><option value="new">New</option><option value="seen">Viewed</option><option value="done">Downloaded</option></select><button class="small ghost" id="feed-refresh">Refresh</button></div>
 <div id="feed"></div>
 <p class="sub" id="feed-none" hidden>No item matches the filter.</p>
-<button class="more" id="feed-more" hidden></button>
+<div class="pager" id="feed-more" hidden></div>
 </details>
 </div>
 </div>
@@ -327,10 +357,12 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 (function(){
 'use strict';
 var FAST = 1500, SLOW = 8000;
-var LIMITS = {decided: 5, library: 15, feed: 12};  /* rows shown before 'Show more' */
+/* rows a long list shows at first: [a phone or a narrow window, two columns]. The feed stands beside three blocks
+   there, so it starts longer; the same number is one step of 'Show more' */
+var LIMITS = {decided: [5, 8], library: [10, 12], feed: [10, 25]};
+var NO_FILTER = {library: 7, feed: 6};  /* a list up to this long gets no filter */
 var lastKeys = {}, lastState = null, lastPending = null, lastPolls = null, lastRelRev = null, timer = null, refreshing = false;
 var lastLibRev = null, curLibRev = null, lastLibProblem = null, libProblem = null, libLoaded = false, libLoading = false;
-var expanded = {};
 
 function $(id){ return document.getElementById(id); }
 function el(tag, cls, text){
@@ -386,26 +418,61 @@ function showError(id, err){
 
 /* ------------------------------------------------------- long lists: limit and filter */
 
-/* shows the first LIMITS[id] rows of a list (rows filtered out do not count); returns how many rows match */
+var narrow = window.matchMedia ? window.matchMedia('(max-width:900px)') : {matches: false};  /* the width where the two columns become one */
+function firstRows(id){ return LIMITS[id][narrow.matches ? 0 : 1]; }
+/* list -> the number of rows it was opened to. Kept for this tab only: the way back from the viewer finds the list
+   as it was left, a new visit starts short */
+var opened = {}, pagers = {};
+try { opened = JSON.parse(sessionStorage.getItem('cmh-rows') || '{}') || {}; } catch (e) { opened = {}; }
+function rowLimit(id){ var n = Number(opened[id]), first = firstRows(id); return n > first ? n : first; }
+
+/* shows the first rows of a list (rows filtered out do not count) and says so in its foot; returns how many rows match */
 function applyLimit(id){
-  var box = $(id), btn = $(id + '-more'), max = LIMITS[id], all = !!expanded[id], shown = 0, extra = 0;
+  var box = $(id), bar = $(id + '-more'), p = pagers[id], first = firstRows(id), max = rowLimit(id), count = 0;
   Array.prototype.forEach.call(box.children, function(n){
     if (n.getAttribute('data-off') === '1'){ n.hidden = true; return; }
-    shown++;
-    n.hidden = !all && shown > max;
-    if (n.hidden) extra++;
+    count++;
+    n.hidden = count > max;
   });
-  btn.hidden = shown <= max;
-  btn.textContent = all ? 'Show fewer' : 'Show ' + extra + ' more';
-  return shown;
+  var showing = Math.min(count, max), rest = count - showing, step = Math.min(first, rest);
+  bar.hidden = count <= first;
+  bar.classList.toggle('open', showing > first);
+  p.count.textContent = showing + ' of ' + count;
+  p.fewer.hidden = showing <= first;
+  p.more.hidden = !rest;
+  p.more.textContent = 'Show ' + step + ' more';
+  p.all.hidden = rest <= step;  /* the step already shows the rest */
+  return count;
 }
 function applyFilter(id, test){
   Array.prototype.forEach.call($(id).children, function(n){ n.setAttribute('data-off', test(n) ? '0' : '1'); });
   return applyLimit(id);
 }
+function showRows(id, how){
+  var first = firstRows(id), p = pagers[id];
+  if (how === 'fewer') delete opened[id];
+  else opened[id] = how === 'all' ? 1e9 : rowLimit(id) + first;
+  try { sessionStorage.setItem('cmh-rows', JSON.stringify(opened)); } catch (e) {}
+  applyLimit(id);
+  if (p[how].hidden) (how === 'fewer' ? p.more : p.fewer).focus();  /* the button that was pressed is gone: the focus stays in the foot */
+  /* the list is short again: the window must not be left below its block */
+  if (how === 'fewer' && $(id + '-box').getBoundingClientRect().top < 0) $(id + '-box').scrollIntoView();
+}
 ['decided', 'library', 'feed'].forEach(function(id){
-  $(id + '-more').addEventListener('click', function(){ expanded[id] = !expanded[id]; applyLimit(id); });
+  var bar = $(id + '-more'), p = pagers[id] = {count: el('span', 'sub')};
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', $(id + '-box').querySelector('h2').textContent + ': rows shown');
+  bar.appendChild(p.count);
+  [['fewer', 'Show fewer'], ['more', ''], ['all', 'Show all']].forEach(function(b){
+    p[b[0]] = el('button', 'small ghost', b[1]);
+    p[b[0]].addEventListener('click', function(){ showRows(id, b[0]); });
+    bar.appendChild(p[b[0]]);
+  });
 });
+(function(){  /* the window became narrow or wide (a phone was turned): the first page has another length */
+  var again = function(){ ['decided', 'library', 'feed'].forEach(applyLimit); };
+  if (narrow.addEventListener) narrow.addEventListener('change', again); else if (narrow.addListener) narrow.addListener(again);
+})();
 
 /* blocks that were closed stay closed on the next visit */
 var closedBoxes = {};
@@ -660,6 +727,7 @@ function refreshReviews(rev){
 document.addEventListener('click', function(ev){
   var btn = ev.target.closest ? ev.target.closest('button.discard') : null;
   if (!btn) return;
+  ev.preventDefault();  /* the button is on the line that opens the release */
   var row = btn.closest('[data-id]');
   if (!confirm('Discard this release? Its files are deleted and it is not imported again.')) return;
   btn.disabled = true;
@@ -686,14 +754,10 @@ $('stop-btn').addEventListener('click', function(){
 
 var openLib = {}; /* folders that are open (path -> true): they stay open when the library is listed again */
 
-function libInfo(e){
-  return fmtBytes(e.size) + (e.is_dir ? ' \u00b7 ' + (e.files || 0) + ' files' : '') + ' \u00b7 ' + fmtDate(e.mtime);
-}
-
 function renderEntries(box, entries, depth){
   entries.forEach(function(e){
     var item = el('div', 'lib-item');
-    var row = el('div', 'entry');
+    var row = el('div', 'entry lib');
     var name = el('div', 'name');
     var kids = null, toggle = null, loaded = false;
     item._key = String(e.name || '').toLowerCase();
@@ -701,15 +765,18 @@ function renderEntries(box, entries, depth){
       toggle = el('button', 'toggle');
       name.appendChild(toggle);
     } else {
-      name.textContent = e.name;
+      name.appendChild(el('span', 'title', e.name));
     }
     row.appendChild(name);
-    var info = el('span', 'sub', libInfo(e));
+    /* size, files and date as columns at the right edge: the eye runs down one of them */
+    var info = el('span', 'sub meta');
+    [fmtBytes(e.size), e.is_dir ? (e.files === 1 ? '1 file' : (e.files || 0) + ' files') : '', fmtDate(e.mtime)].forEach(function(t){
+      info.appendChild(el('span', null, t));
+    });
     info.title = (e.is_dir ? (e.files || 0) + ' audio files, ' : '') + 'changed ' + fmtTime(e.mtime);
-    name.appendChild(info);  /* after the name, so a row is one line where the name is short enough */
+    name.appendChild(info);
     if (depth === 0){
-      var del = el('button', 'ghost danger small', 'Delete');
-      del.addEventListener('click', function(){
+      iconButton(row, 'trash', 'Delete', e.is_dir ? 'Delete the folder and everything in it' : 'Delete the file', e.name, 'ghost danger', function(del){
         var msg = 'Delete "' + e.name + '"' + (e.is_dir ? ' and everything in it' : '') + '? This cannot be undone.';
         if (!confirm(msg)) return;
         del.disabled = true;
@@ -717,7 +784,6 @@ function renderEntries(box, entries, depth){
           .then(function(){ delete openLib[e.path]; loadLibrary(); schedule(300); })
           .catch(function(err){ showError('library-error', err); del.disabled = false; });
       });
-      row.appendChild(del);
     }
     item.appendChild(row);
     if (e.is_dir){
@@ -766,7 +832,7 @@ function renderLibrary(data){
     box.appendChild(el('p', 'sub', libProblem ? 'The library folder is not available: ' + libProblem + '.' : 'The library is empty.'));
   }
   $('library-count').textContent = entries.length ? '(' + entries.length + ')' : '';
-  $('library-filter').hidden = entries.length <= LIMITS.library / 2;
+  $('library-filter').hidden = entries.length <= NO_FILTER.library;
   if ($('library-filter').hidden) $('library-filter').value = '';
   renderEntries(box, entries, 0);
   filterLibrary();
@@ -969,7 +1035,7 @@ function renderFeed(sources){
   $('feed-line').title = checked ? 'Last check: ' + fmtTime(checked) : '';
   if (!total && !box.firstChild) box.appendChild(el('p', 'sub', 'The feed has no items.'));
   $('feed-tools').hidden = false;
-  $('feed-filter').hidden = $('feed-state').hidden = total <= LIMITS.feed / 2;
+  $('feed-filter').hidden = $('feed-state').hidden = total <= NO_FILTER.feed;
   if ($('feed-filter').hidden) $('feed-filter').value = $('feed-state').value = '';  /* no filter without its controls */
   filterFeed();
 }
@@ -992,7 +1058,7 @@ function iconButton(cell, icon, label, title, name, cls, click){
   svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
   path.setAttribute('d', ICONS[icon]);
   svg.appendChild(path);
-  var b = el('button', cls);
+  var b = el('button', 'icon' + (cls ? ' ' + cls : ''));
   b.title = title;
   b.setAttribute('aria-label', label + ' ' + name + '. ' + title);
   b.appendChild(svg);
@@ -1023,6 +1089,8 @@ function loadDownloads(){
     if (lastDoneIds !== null && doneIds !== lastDoneIds) loadFeed();  /* a finished download marks its feed item as done */
     lastDoneIds = doneIds;
     $('dl-box').hidden = !list.length;
+    var active = list.filter(function(x){ return x.state === 'running'; }).length;  /* readable while the block is closed */
+    $('dl-count').textContent = '(' + list.length + ')' + (active ? ' \u00b7 ' + active + ' downloading' : '');
     /* An unchanged row is not touched, and the buttons of a row stay while it offers the same actions:
        focus and tooltips survive the polls. */
     var kept = {};

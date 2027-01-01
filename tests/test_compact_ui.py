@@ -29,9 +29,9 @@ def test_release_rows_are_one_line_with_the_details_behind_it():
     waiting = Release("id1", "Artist - Album <x>", "h", "pending", NOW, report={"kept_tracks": ["a", "b"], "total_bytes": 2048})
     failed = Release("id2", "Other", "h2", "failed", NOW, error="archive is damaged")
     page = webmod.render_index([waiting], [failed])
-    assert '<details class="rel" data-id="id1" open>' in page and "Artist - Album &lt;x&gt;" in page  # waiting: open, Discard in reach
+    assert '<details class="rel" data-id="id1">' in page and "Artist - Album &lt;x&gt;" in page  # waiting: one line, Discard on it
     assert '<details class="rel" data-id="id2">' in page and "Error: archive is damaged</div></summary>" in page  # the problem shows closed
-    assert page.count('class="danger small discard"') == 1
+    assert page.count('class="ghost small danger discard"') == 1
     for box in ('id="waiting-box" open>', 'id="decided-box" open>', 'id="library-more"', 'id="feed-more"', 'id="feed-filter"'):
         assert box in page
     assert 'id="decided-box" open hidden>' in webmod.render_index([], [])  # nothing to show: no empty box

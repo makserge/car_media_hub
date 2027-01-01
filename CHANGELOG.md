@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.26
+
+- **Waiting to be added** takes one line per release, with the reason and a discard button on it; the details open with a
+  click.
+- The wide **Show more** buttons are now a line that says how many rows show, with **Show more**, **Show all** and **Show
+  fewer**. It stays at the lower edge of the window while a list is open further, the lists start a little longer on a wide
+  screen, and the way back from the browser finds them as they were left.
+- The library shows size, files and date in columns and a delete icon.
+- **Browser downloads** can be closed; its title says how many downloads there are and how many run.
+
 ## 0.0.25
 
 - **Browser downloads** is a table over the full width of the page: status, downloaded, size, progress, speed and time
