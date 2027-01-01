@@ -223,8 +223,30 @@ input[type=search]{flex:1 1 110px}
 .entry .msg{flex-basis:100%;white-space:normal}
 .entry button.toggle{background:none;color:var(--info);padding:4px 0;text-align:left;font-size:.95rem;font-weight:600;min-height:0;word-break:break-word}
 .entry progress{flex:1 1 100%;margin:0}
-.dl .name{flex-basis:100%}.dl .sub{white-space:normal} /* the name has its own line, the buttons are below it */
-.dl button.stop,#stop-btn{margin-left:auto} /* at the right edge: the text before it changes its length all the time */
+#stop-btn{margin-left:auto} /* at the right edge: the text before it changes its length all the time */
+.dltable{width:100%;border-collapse:collapse;font-size:.85rem}
+.dltable th{text-align:left;font-weight:600;font-size:.75rem;color:var(--mute);padding:2px 10px 4px 0}
+.dltable td{border-top:1px solid var(--line);padding:5px 10px 5px 0;vertical-align:middle}
+.dltable .num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;width:1%}
+.dltable .state{white-space:nowrap;width:1%}
+.dltable .file{word-break:break-word;min-width:180px}.dltable .file .sub{display:block}
+.dltable progress{display:inline-block;width:70px;height:6px;margin:0 8px 0 0;vertical-align:middle}
+.dltable .st-done{color:var(--ok)}.dltable .st-blocked,.dltable .st-failed{color:var(--bad)}.dltable .st-stalled{color:var(--warn)}
+.dltable .actions{width:1%;white-space:nowrap;text-align:right;padding-right:0}
+.dltable .actions .label{display:none}
+.dltable .actions button{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:34px;padding:0;margin-left:4px;vertical-align:middle}
+.dltable .actions svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+@media(max-width:900px){ /* a phone or a narrow window: each download is a block, the figures are named, the buttons stay on the right */
+.dltable,.dltable tbody{display:block}.dltable thead{display:none}
+.dltable tr{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;border-top:1px solid var(--line);padding:5px 0}
+.dltable td,.dltable td.num,.dltable td.state{display:block;border:0;padding:0;width:auto;min-width:0}
+.dltable .file{flex:1 1 100%}.dltable td:empty{display:none}
+.dltable td[data-label]::before{content:attr(data-label) ' ';color:var(--mute);font-size:.75rem}
+.dltable td.bar{flex:1 1 100%;display:flex;align-items:center;gap:8px}.dltable progress{order:1;flex:1 1 auto;width:auto;margin:0}
+.dltable .actions{width:auto;margin-left:auto}
+/* a touch screen shows no tooltips: the buttons are named */
+.dltable .actions button{gap:5px;padding:0 10px}.dltable .actions .label{display:inline}
+}
 .children{margin:0 0 4px 6px;padding-left:8px;border-left:2px solid var(--line)}
 .feedlink,.feedlink:visited{color:var(--info);word-break:break-word;text-decoration:none}.feedlink:hover{text-decoration:underline}
 .feedlink.name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;padding:3px 0}
@@ -250,6 +272,14 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 </div>
 </details>
 
+<div class="panel" id="dl-box" hidden>
+<h2>Browser downloads</h2>
+<table class="dltable">
+<thead><tr><th>File</th><th>Status</th><th class="num">Downloaded</th><th class="num">Size</th><th class="num">Progress</th><th class="num">Speed</th><th class="num">Time left</th><th class="actions">Actions</th></tr></thead>
+<tbody id="dl-list"></tbody>
+</table>
+</div>
+
 <div class="cols">
 <div class="col-main">
 <div class="panel" id="statusbar">
@@ -261,11 +291,6 @@ details ul{max-height:200px;overflow:auto;font-size:.8rem;padding-left:20px;marg
 <div id="sync"></div>
 <div id="sources"></div>
 <div class="error" id="status-error" hidden></div>
-</div>
-
-<div class="panel" id="dl-box" hidden>
-<h2>Browser downloads</h2>
-<div id="dl-list"></div>
 </div>
 
 <details class="panel" id="decided-box" open@@DECIDEDHIDDEN@@>
@@ -956,18 +981,41 @@ function fmtEta(sec){
   if (sec < 3600) return Math.round(sec / 60) + ' min';
   return Math.floor(sec / 3600) + ' h ' + Math.round((sec % 3600) / 60) + ' min';
 }
-function dlButton(row, it, label, action, title, ask){
-  var b = el('button', 'small', label);
+var ICONS = {  /* 24x24 line drawings */
+  stop: 'M7 7h10v10H7z',
+  open: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
+  unpack: 'M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1zM3 4h18v4H3zM12 11v6M9 14l3 3 3-3',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3'
+};
+function iconButton(cell, icon, label, title, name, cls, click){
+  var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', ICONS[icon]);
+  svg.appendChild(path);
+  var b = el('button', cls);
   b.title = title;
-  if (action === 'cancel') b.classList.add('stop');
-  b.addEventListener('click', function(){
+  b.setAttribute('aria-label', label + ' ' + name + '. ' + title);
+  b.appendChild(svg);
+  b.appendChild(el('span', 'label', label));
+  b.addEventListener('click', function(){ click(b); });
+  cell.appendChild(b);
+}
+function dlButton(cell, it, icon, label, action, title, cls, ask){
+  iconButton(cell, icon, label, title, it.name, cls, function(b){
     if (ask && !confirm(ask)) return;
     b.disabled = true;
-    post('api/browser/downloads/' + action, {id: it.id}).then(loadDownloads).catch(function(){ b.disabled = false; });
+    post('api/browser/downloads/' + action, {id: it.id})
+      .then(function(){ if (dlRows[it.id]) dlRows[it.id].sig = dlRows[it.id].acts = ''; loadDownloads(); })
+      .catch(function(){ b.disabled = false; });
   });
-  row.appendChild(b);
 }
-var lastDoneIds = null;
+function dlCell(tr, cls, label, text){
+  var td = el('td', cls, text);
+  if (label && text) td.setAttribute('data-label', label);
+  tr.appendChild(td);
+  return td;
+}
+var lastDoneIds = null, dlRows = {};
 function loadDownloads(){
   api('api/browser/downloads').then(function(d){
     var list = d.downloads || [], box = $('dl-list');
@@ -975,42 +1023,60 @@ function loadDownloads(){
     if (lastDoneIds !== null && doneIds !== lastDoneIds) loadFeed();  /* a finished download marks its feed item as done */
     lastDoneIds = doneIds;
     $('dl-box').hidden = !list.length;
-    clear(box);
-    list.forEach(function(it){
-      var row = el('div', 'entry dl'), name = el('span', 'name', it.name);
-      name.title = it.name;
-      row.appendChild(name);
-      if (it.state === 'running'){
-        var line = it.total
-          ? fmtBytes(it.received) + ' / ' + fmtBytes(it.total) + ' (' + Math.round(100 * it.received / it.total) + '%)'
-          : fmtBytes(it.received) + ' (size unknown)';
-        if (it.speed) line += ' \u00b7 ' + fmtBytes(it.speed) + '/s';
-        if (it.eta !== undefined) line += ' \u00b7 about ' + fmtEta(it.eta) + ' left';
-        else if (it.stalled) line += ' \u00b7 no progress for a while';
-        row.appendChild(el('span', 'sub', line));
-        dlButton(row, it, 'Stop', 'cancel', 'Stops the download; what is there is kept');
-        var bar = el('progress'); bar.max = 100; bar.value = it.total ? Math.round(100 * it.received / it.total) : 0;
-        if (!it.total) bar.removeAttribute('value');
-        row.appendChild(bar);
-      } else if (it.state === 'paused'){
-        row.appendChild(el('span', 'sub msg', 'paused at ' + fmtBytes(it.received) + (it.total
-          ? ' / ' + fmtBytes(it.total) + ' (' + Math.round(100 * it.received / it.total) + '%)' : '')));
-        if (it.again){
-          var again = el('button', 'small', 'Open the ' + it.again);  /* "page", or "site" when only that is known */
-          again.title = 'Opens ' + it.site + ' in the embedded browser: start the download there again, the saved part is then used';
-          again.addEventListener('click', function(){ location.href = 'viewer?again=' + encodeURIComponent(it.id) + '&n=' + Date.now(); });
-          row.appendChild(again);
-        }
-        dlButton(row, it, 'Unpack what is there', 'unpack', 'Adds the complete files of the unfinished archive as an incomplete release');
-        dlButton(row, it, 'Delete', 'delete', 'Deletes the saved part', 'Delete the saved part of ' + it.name + '?');
-      } else if (it.state === 'done'){
-        row.appendChild(el('span', 'sub msg', fmtBytes(it.received) + ' - saved; it will be checked in a few minutes, see Recently added for the result'));
-      } else {
-        row.appendChild(el('span', 'sub', it.state));
-      }
-      if (it.note) row.appendChild(el('span', 'sub msg', it.note));
-      box.appendChild(row);
+    /* An unchanged row is not touched, and the buttons of a row stay while it offers the same actions:
+       focus and tooltips survive the polls. */
+    var kept = {};
+    Object.keys(dlRows).forEach(function(id){  /* gone rows first: a row that only moves up would lose the focus */
+      if (!list.some(function(x){ return x.id === id; }) && dlRows[id].tr.parentNode === box) box.removeChild(dlRows[id].tr);
     });
+    list.forEach(function(it, i){
+      var sig = JSON.stringify(it), acts = [it.state, it.again, it.site, it.name].join('|'), old = dlRows[it.id];
+      if (old && old.sig === sig){
+        kept[it.id] = old;
+        if (box.children[i] !== old.tr) box.insertBefore(old.tr, box.children[i] || null);
+        return;
+      }
+      var tr = el('tr'), running = it.state === 'running';
+      var file = dlCell(tr, 'file', '', it.name);
+      file.title = it.name;
+      if (it.state === 'done') file.appendChild(el('span', 'sub', 'It will be checked in a few minutes, see Recently added for the result'));
+      if (it.note) file.appendChild(el('span', 'sub', it.note));
+      dlCell(tr, 'state st-' + (running && it.stalled ? 'stalled' : it.state), '',
+             running ? (it.stalled ? 'no progress' : 'downloading') : it.state === 'done' ? 'saved' : it.state);
+      var has = running || it.state === 'paused' || it.state === 'done' || it.received > 0;
+      dlCell(tr, 'num', 'Downloaded', has ? fmtBytes(it.received) : '');
+      var total = it.total || (it.state === 'done' ? it.received : 0);
+      dlCell(tr, 'num', 'Size', total ? fmtBytes(total) : has ? 'unknown' : '');
+      var percent = total ? Math.min(100, Math.round(100 * it.received / total)) : null;
+      var done = dlCell(tr, running ? 'num bar' : 'num', 'Progress', percent === null ? '' : percent + '%');
+      if (running){
+        var bar = el('progress'); bar.max = 100;
+        if (percent !== null) bar.value = percent;
+        bar.setAttribute('aria-label', 'Progress of ' + it.name);
+        done.insertBefore(bar, done.firstChild);
+        if (percent === null) done.setAttribute('data-label', 'Progress');
+      }
+      dlCell(tr, 'num', 'Speed', running && it.speed ? fmtBytes(it.speed) + '/s' : '');
+      dlCell(tr, 'num', 'Time left', running && it.eta !== undefined ? fmtEta(it.eta) : '');
+      var actions = dlCell(tr, 'actions', '');
+      if (running) dlButton(actions, it, 'stop', 'Stop', 'cancel', 'Stop the download; what is there is kept', 'stop');
+      if (it.state === 'paused'){
+        if (it.again) iconButton(actions, 'open', 'Open ' + it.again, 'Open the ' + it.again + ': start the download on ' + it.site + ' again, the saved part is then used', it.name, '', function(){
+          location.href = 'viewer?again=' + encodeURIComponent(it.id) + '&n=' + Date.now();
+        });
+        dlButton(actions, it, 'unpack', 'Unpack', 'unpack', 'Unpack what is there: adds the complete files as an incomplete release', 'ghost');
+        dlButton(actions, it, 'trash', 'Delete', 'delete', 'Delete the saved part', 'danger', 'Delete the saved part of ' + it.name + '?');
+      }
+      if (old && old.acts === acts){  /* the figures are new, the buttons stay */
+        while (old.tr.children.length > 1) old.tr.removeChild(old.tr.firstChild);
+        while (tr.children.length > 1) old.tr.insertBefore(tr.firstChild, old.tr.lastChild);
+        tr = old.tr;
+      } else if (old && old.tr.parentNode === box) box.removeChild(old.tr);
+      if (box.children[i] !== tr) box.insertBefore(tr, box.children[i] || null);
+      kept[it.id] = {sig: sig, acts: acts, tr: tr};
+    });
+    while (box.children.length > list.length) box.removeChild(box.lastChild);
+    dlRows = kept;
   }).catch(function(){});
 }
 setInterval(loadDownloads, 3000);

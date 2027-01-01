@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.25
+
+- **Browser downloads** is a table over the full width of the page: status, downloaded, size, progress, speed and time
+  left in columns, and icon buttons on the right. On a narrow screen each download is a block and the buttons are named.
+
 ## 0.0.24
 
 - The status of the page no longer stops updating after the tab was switched away and back within a few seconds.
