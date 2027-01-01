@@ -80,7 +80,7 @@ S.probe=function(url){return F(url,{cache:'no-store'}).then(function(r){if(failu
 /* ---- probes on wake-up */
 var hiddenAt=0,lastProbe=0,held=[];
 function runHeld(){var h=held;held=[];h.forEach(function(f){try{f();}catch(e){}});}
-function check(force){if(S.failed||S.recovering)return;var n=Date.now();if(!force&&n-lastProbe<5000)return;lastProbe=n;
+function check(force){if(S.failed||S.recovering)return;var n=Date.now();if(!force&&n-lastProbe<5000){if(!document.hidden)runHeld();return;}lastProbe=n;
 ping().then(function(ok){if(ok===true){S.ok();runHeld();}else if(ok===false){recover();}else{ST(function(){check(true);},3000);}});}
 document.addEventListener('visibilitychange',function(){
 if(document.hidden){hiddenAt=Date.now();return;}

@@ -119,10 +119,10 @@ class ResumeMixin:
             if not live.get("kept") and not live.get("keeping"):
                 live["keeping"] = True
                 self._spawn(self._keep(guid))
-        if total and not live.get("matched"):
+        if (total or received) and not live.get("matched"):
             live["matched"] = True
-            same = [g for g, row in self.downloads.items() if g != guid and row["state"] == "paused"
-                    and row["total"] == total and g not in self._jobs]
+            same = [g for g, row in self.downloads.items() if g != guid and row["state"] == "paused" and g not in self._jobs
+                    and (row["total"] == total if row["total"] else row["name"] == piece["name"])]
             if same:  # of several files of this size the one with the same name
                 self._spawn(self._continue_with(min(same, key=lambda g: self.downloads[g]["name"] != piece["name"]), guid))
 
@@ -571,7 +571,11 @@ class ResumeMixin:
             self._note_page(self.downloads[guid], self._pieces[guid])
 
     async def housekeep(self) -> None:
-        """Delete pieces that are too old, and the oldest ones when the disk is almost full."""
+        """Delete pieces that are too old, and the oldest ones when the disk is almost full. A complete piece whose hand-over
+        failed or was interrupted is handed over again first: no link is needed for that."""
+        for guid, row in list(self.downloads.items()):
+            if row["state"] == "paused" and guid not in self._jobs and row["total"] and self._store.size(guid) == row["total"]:
+                await self._complete(guid)
         idle = [g for g, row in self.downloads.items() if row["state"] == "paused" and g not in self._jobs]
         if not idle:
             return

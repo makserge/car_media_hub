@@ -348,6 +348,7 @@ def clean_release(root: Path, cfg: Config, is_known_track: Callable[[str], bool]
         known = digest not in seen and cfg.dedupe_tracks and is_known_track(digest)
         if known:
             report.known_digests.append(digest)
+            seen.add(digest)  # further copies are duplicates within the release
         if digest in seen or known:
             path.unlink()
             report.removed_duplicate_tracks.append(rel)

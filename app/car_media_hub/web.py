@@ -121,9 +121,11 @@ def _render_row(rel: Any) -> str:
     # a release that brought nothing new: say where its tracks are instead of "0 tracks, 0 B"
     already = ""
     folders = _as_list(report.get("already_in"))
-    if rel.status == "empty" and folders:
-        already = (f'<div class="sub">{int(report.get("known_tracks") or 0)} tracks are in the library already: '
-                   f'{e(", ".join(str(f) for f in folders))}</div>')
+    known = int(report.get("known_tracks") or 0)
+    if rel.status == "empty" and known:
+        where = (f'are in the library already: {e(", ".join(str(f) for f in folders))}' if folders
+                 else "are known from an earlier import")
+        already = f'<div class="sub">{known} tracks {where}</div>'
         bits = []
     if report.get("source"):
         bits.append("from " + e(str(report["source"])))
@@ -1002,7 +1004,7 @@ function loadDownloads(){
         dlButton(row, it, 'Unpack what is there', 'unpack', 'Adds the complete files of the unfinished archive as an incomplete release');
         dlButton(row, it, 'Delete', 'delete', 'Deletes the saved part', 'Delete the saved part of ' + it.name + '?');
       } else if (it.state === 'done'){
-        row.appendChild(el('span', 'sub msg', fmtBytes(it.received) + ' - saved; it is checked and added to the library'));
+        row.appendChild(el('span', 'sub msg', fmtBytes(it.received) + ' - saved; it will be checked in a few minutes, see Recently added for the result'));
       } else {
         row.appendChild(el('span', 'sub', it.state));
       }

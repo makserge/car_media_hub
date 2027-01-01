@@ -1068,6 +1068,7 @@ class EmbeddedBrowser(ResumeMixin):
             self._blanked = False
         elif not self._blanked:
             self._blanked = True
+            self._requested = None  # the same viewer page coming back loads its item again
             log.info("browser: session limit reached; kept until the download ends, its pages are left")
             sessions = [self._session, *(tab["_session"] for tab in self._tabs if tab)]
             for session in filter(None, sessions):
@@ -1371,6 +1372,7 @@ class EmbeddedBrowser(ResumeMixin):
             ext = next((x for x in sorted(ARCHIVE_EXTS, key=len, reverse=True) if name.lower().endswith(x)), "")
             stem = name[: len(name) - len(ext)]
             temp = ready / f".{guid}.part"  # a dot name is ignored by the inbox until the rename
+            temp.unlink(missing_ok=True)  # left by a restart during the copy
             out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(out, "wb") as dst, os.fdopen(fd, "rb", closefd=False) as src:
@@ -1404,6 +1406,8 @@ class EmbeddedBrowser(ResumeMixin):
         return final
 
     async def _finish_download(self, guid: str) -> None:
+        piece = self._pieces.get(guid)  # read before it is released
+        of_item = tuple(piece["item"]) if piece and piece.get("item") else None
         item = self.downloads.get(guid)
         name = self._dl_names.pop(guid, "")
         if item is None:
@@ -1417,7 +1421,8 @@ class EmbeddedBrowser(ResumeMixin):
         else:
             item["state"], item["note"] = "done", ""
             log.info("browser: download %s finished (%d bytes), in %s, to be checked and added to the library", name, item["received"], dest.parent)
-            self._item_done()
+            if of_item:
+                self._item_done(of_item)  # the item it was started for, not what is open now
         item["ended"] = time.time()
         self._broadcast(self._status())
 
@@ -1680,6 +1685,7 @@ class EmbeddedBrowser(ResumeMixin):
         elif kind == "resize":
             await self.resize(int(message.get("w", WIDTH)), int(message.get("h", HEIGHT)), float(message.get("dpr", 1)))
         elif kind == "nav":
+            self._item, self._item_url = None, ""  # downloads of a typed address are not the feed item's
             await self.navigate(str(message.get("url", "")))
         elif kind in ("back", "forward"):  # the history of the embedded browser; the host's Back button never touches it
             history = await self._cmd("Page.getNavigationHistory")

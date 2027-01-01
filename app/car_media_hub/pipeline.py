@@ -1059,16 +1059,19 @@ class Controller:
 
         return check
 
-    def _folders_of(self, digests: list[str], limit: int = 3) -> list[str]:
-        """The library folders that hold these known tracks, the one with the most of them first."""
-        found: Counter[str] = Counter()
+    async def _folders_of(self, digests: list[str], limit: int = 3) -> list[str]:
+        """The library folders that hold these known tracks, the one with the most of them first. A folder that was
+        removed outside the add-on is not named."""
+        found: Counter[Path] = Counter()
         for release_id, relpath in self.db.track_places(digests):
             release = self.db.get(release_id)
             if release is None:  # found by index_library(): the path is the library's
-                found[relpath.split("/")[0]] += 1
-            else:
-                found[Path(release.library_path).name if release.library_path else release.name] += 1
-        return [name for name, _count in found.most_common(limit)]
+                found[Path(self.cfg.library_dir) / relpath.split("/")[0]] += 1
+            elif release.library_path:
+                found[Path(release.library_path)] += 1
+        places = [path for path, _count in found.most_common()]
+        there = await asyncio.to_thread(lambda: [path.name for path in places if os.path.exists(path)])  # False on a dead share
+        return there[:limit]
 
     def _added_message(self, release: Release, count: int, dest: Path) -> str:
         report = release.report
@@ -1299,8 +1302,8 @@ class Controller:
                 if not report_obj.kept_tracks:
                     await asyncio.to_thread(_rmtree, staging)
                     known = len(report_obj.known_digests)
-                    folders = self._folders_of(report_obj.known_digests)
-                    if folders:
+                    folders = await self._folders_of(report_obj.known_digests)
+                    if known:
                         report.update(known_tracks=known, already_in=folders)
                     self.db.update(release_id, status="empty", report=report,
                                    staging_path=None, decided_at=self.clock())
@@ -1313,7 +1316,8 @@ class Controller:
                                 "Car Media and Trips: nothing new",
                                 f"nothing new in {md_escape(name)}"
                                 + (f": {known} track(s) are in the library already, in "
-                                   f"{md_escape(', '.join(folders))}" if folders else ""),
+                                   f"{md_escape(', '.join(folders))}" if folders else
+                                   f": {known} track(s) are known from an earlier import" if known else ""),
                             ),
                         )
                     self._space_is_back()
@@ -1569,8 +1573,11 @@ class Controller:
 
     async def _nothing_new(self, release: Release) -> Release:
         """Settle a waiting release of which every track has reached the library meanwhile."""
+        digests = list(dict.fromkeys(digest for _rel, digest in release.report.get("kept_tracks", [])))
+        report = dict(release.report, kept_tracks=[], total_bytes=0, known_tracks=len(digests),
+                      already_in=await self._folders_of(digests))
         await asyncio.to_thread(_rmtree, release.staging_path)
-        self.db.update(release.id, status="empty", decided_at=self.clock(), staging_path=None, error=None)
+        self.db.update(release.id, report=report, status="empty", decided_at=self.clock(), staging_path=None, error=None)
         logger.info("Release %s (%s): all its tracks are in the library already", release.id, release.name)
         await self._clear_notifications(release.id)
         return self.db.get(release.id) or release

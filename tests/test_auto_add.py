@@ -116,3 +116,25 @@ async def test_a_release_with_nothing_new_says_where_the_tracks_are(tmp_path):
     row = _render_row(empty)
     assert "1 tracks are in the library already: Album" in row and "nothing new" in row
     assert "0 tracks" not in row and "duplicate tracks" not in row
+
+
+async def test_nothing_new_does_not_name_a_folder_that_is_gone(tmp_path):
+    import shutil
+
+    from car_media_hub.web import _render_row
+
+    cfg, _ha, ctl = make(tmp_path)
+    drop_album(cfg.inbox_dir)
+    await scan(ctl)
+    data = (cfg.library_dir / "Album" / "01 Song.mp3").read_bytes()
+    shutil.rmtree(cfg.library_dir / "Album")
+    (cfg.library_dir / "Other").mkdir()
+    (cfg.library_dir / "Other" / "x.mp3").write_bytes(b"x")
+    again = cfg.inbox_dir / "Again"
+    again.mkdir()
+    (again / "a.mp3").write_bytes(data)
+    (again / "b.mp3").write_bytes(data)
+    await scan(ctl)
+    [empty] = ctl.db.list(statuses=["empty"])
+    assert empty.report["already_in"] == [] and empty.report["known_tracks"] == 1
+    assert "1 tracks are known from an earlier import" in _render_row(empty)

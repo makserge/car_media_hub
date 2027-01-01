@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.24
+
+- The status of the page no longer stops updating after the tab was switched away and back within a few seconds.
+- A paused download of unknown size is continued by a new download of the same name, and a complete file that could not be
+  handed over is handed over again by itself.
+- **Open the page** no longer opens a feed item for a download started from a typed address. Coming back to the viewer
+  after the session limit loads the page again.
+- *Nothing new* names only folders that exist and is explained also for a release that was waiting. The line of a finished
+  download points to *Recently added* for the result.
+- A download started for a feed item marks that item even if another address was typed meanwhile, and *nothing new* also
+  works while the library share is down.
+
 ## 0.0.23
 
 - **A long download is no longer cut off after 4 hours.** The embedded browser is stopped at its session limit only when no
